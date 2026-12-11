@@ -1,0 +1,453 @@
+# RAG Forge — Implementation Roadmap
+
+**Status:** Foundation documents reviewed in Phase 0.7; final developer review and the initial Git baseline are pending. All implementation tasks and application acceptance checks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+
+## 1. Implementation principles
+
+- Deliver small, working vertical slices with concurrent tests. Start with deterministic substitutes, introduce paid adapters only behind controls, and do not scaffold packages, endpoints or entities before a task needs them.
+- Use stable task and requirement IDs. Review consequential choices with the developer: dependency compatibility, permissions and deletion behavior, cost admission, judge calibration, and publication boundaries. Record decisions and trade-offs rather than silently changing approved scope.
+- Prefer brief, meaningful Git commits after verification and review. Commit suggestions below are for the developer or a separately authorized action; neither a task nor verification grants permission to commit or push.
+- Report what was implemented and what passed, failed, was skipped, blocked, or not run. Never turn fixture results into model-quality claims.
+
+## 2. Release milestones
+
+| Milestone | Entry and exit |
+| --- | --- |
+| First working MVP | After scaffolding and a fixture ingest, verify the shared LangChain/FastAPI path with deterministic embeddings, scoped semantic Qdrant search, chunking, grounded answers, citations and abstention (2.2). Separately verify the provider/security path (2.3–2.4) and perform the authorized smoke (2.5) if approved; lack of approval does not invalidate the deterministic MVP but leaves live behavior unverified. No full frontend, dashboard or experiment framework is required. |
+| Complete Core | Verify every Core row in §6, including the baseline graph, hybrid retrieval, knowledge management and approved corpus, evaluation/dashboard, observability, local delivery and isolated static replay (8.3). A documented, authorized comparison can supply genuine benchmark replay assets without an interactive experiment framework. |
+| Final portfolio release | Verify Core and all Advanced requirements, including corrective retrieval, reranking, rewrite, grounding and regeneration, evaluation trend/regression analysis, interactive comparisons and meaningful authorized real evidence. Verify the published replay and the final security gate (8.4). Optional connectors, LangSmith, Ollama/local embeddings and OCR are not required. |
+
+## 3. Implementation phases and tasks
+
+Phase numbers organize the work, not a rigid serial schedule. Do foundational metering, approval, diagnostics and redaction in Phase 2, before real requests, and expand their UX in Phase 6. Baseline LangGraph and hybrid retrieval in Phase 4 are Core, not dependent on Advanced correction. Begin Phase 8 local delivery and Core replay work once their listed prerequisites are verified; interactive experimentation and Advanced trends are not prerequisites for Core. Independent tasks can be reviewed separately; a task that consumes paid execution or public publication still needs its explicit gate. Phase 3 uses fixtures until actual uploads are cleared.
+
+Task effort labels describe recommended Codex reasoning, not elapsed time. Expense refers to application API usage; paid access is never implied by a phase or task. Verification commands are prospective and depend on tools selected/configured by the corresponding implementation task.
+
+### Phase 0 — Project foundation
+
+Foundation artifacts reviewed for positioning, scope, architecture, verification, and security alignment; this is not application acceptance:
+
+- 0.1 Project foundation: [README](../README.md), [AGENTS](../AGENTS.md), and [ignore policy](../.gitignore).
+- 0.2 [Product and system requirements](REQUIREMENTS.md).
+- 0.3 [System architecture](ARCHITECTURE.md).
+- 0.4 [Testing and AI evaluation strategy](TEST_STRATEGY.md).
+- 0.5 [Security, privacy and cost control](SECURITY.md).
+- 0.6 Implementation roadmap (this document).
+
+#### 0.7 Review and establish the foundation baseline
+
+- [ ] **Pending final developer review and commit. Objective and scope:** Review foundation consistency and repository hygiene, and record the developer's early license selection. Recommend the [MIT License](https://opensource.org/license/mit) for original RAG Forge material: it permits broad reuse and redistribution with notice retention. Third-party corpus content retains its own license and attribution; MIT does not grant redistribution rights to it. Do not add a license file without developer approval.
+- **Prerequisites:** 0.1, 0.2, 0.3, 0.4, 0.5, 0.6. **Requirements:** NFR-MAINT-001, NFR-TEST-001.
+- **Acceptance:** The developer reviews the foundation, records the license decision, and establishes the initial Git baseline. The baseline commit need not contain its own hash; use Git history or a subsequent progress update.
+- **Verification:** Phase 0.7 reviewed scope and security gates, local links, requirement and task IDs, whitespace, ignore rules and candidate files for secret patterns. Developer approval and the initial commit are not yet verified.
+- **Reasoning / API expense:** Medium / none.
+- **Learning objective:** Review a traceable planning baseline. **Suggested commit:** `docs: establish RAG Forge foundation`.
+
+### Phase 1 — Backend scaffolding
+
+#### 1.1 Initialize the backend toolchain
+
+- [ ] **Pending. Objective and scope:** Set up a minimal Python 3.12 package with uv, Ruff, Pytest and a committed lockfile. Review compatibility; add dependencies only when the current slice needs them.
+- **Prerequisites:** 0.7. **Requirements:** NFR-MAINT-001, NFR-DEPLOY-001.
+- **Acceptance:** A fresh locked environment resolves and runs lint and a basic test; no speculative packages are scaffolded.
+- **Verification:** Run locked uv sync, Ruff and Pytest using the project configuration established here.
+- **Reasoning / API expense:** Medium / none.
+- **Learning objective:** Build a reproducible Python toolchain. **Suggested commit:** `build: initialize locked Python backend`.
+
+#### 1.2 Add the local API and settings
+
+- [ ] **Pending. Objective and scope:** Expose FastAPI health and readiness; add typed Pydantic settings, safe templates and ignored runtime paths. Bind to loopback, establish explicit Host and Origin allowlists, and enforce same-origin/request-binding protections on sensitive browser mutations as routes are introduced.
+- **Prerequisites:** 1.1. **Requirements:** NFR-DEPLOY-001, NFR-SEC-001, NFR-MAINT-001.
+- **Acceptance:** Health, readiness and invalid configuration have predictable responses; no keys appear in settings output and probes make no paid calls. Disallowed hosts and origins are rejected; sensitive mutations also require valid request binding, not CORS alone.
+- **Verification:** Pytest API contract and config tests covering host/origin rejection, request binding for mutations, unavailable dependencies and denied provider transport.
+- **Reasoning / API expense:** Medium / none.
+- **Learning objective:** Separate liveness, readiness and configuration. **Suggested commit:** `feat: add local API health and settings`.
+
+#### 1.3 Establish local persistence and Qdrant
+
+- [ ] **Pending. Objective and scope:** Set up Qdrant-only Compose with local binding and persistent storage, plus minimal SQLite schema/migrations and a narrow persistence boundary.
+- **Prerequisites:** 1.2. **Requirements:** NFR-DEPLOY-001, NFR-REL-001, NFR-MAINT-001.
+- **Acceptance:** Qdrant can be reached locally without public exposure; temporary SQLite databases initialize and migrate reproducibly; unavailable dependencies affect readiness safely.
+- **Verification:** Validate Compose configuration; in this later implementation task run a local connectivity check and Pytest temporary-store/migration tests.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Verify local store boundaries without coupling them. **Suggested commit:** `feat: establish local SQLite and Qdrant persistence`.
+
+#### 1.4 Introduce deterministic providers and CI smoke
+
+- [ ] **Pending. Objective and scope:** Define narrow embedding/generation contracts with fixture substitutes. Add a small locked, credential-free PR smoke profile with provider egress denied during tests.
+- **Prerequisites:** 1.1, 1.2. **Requirements:** FR-RAG-005, NFR-TEST-001, NFR-CI-001.
+- **Acceptance:** Substitutes satisfy typed contracts; standard checks pass without AI keys, and a controlled unexpected outbound attempt is denied and surfaced.
+- **Verification:** Run provider contract tests, inspect CI permissions and run a credential-free CI smoke profile.
+- **Reasoning / API expense:** Medium / none.
+- **Learning objective:** Make inference dependencies replaceable and testable. **Suggested commit:** `test: add deterministic providers and CI smoke`.
+
+### Phase 2 — Core RAG engine
+
+#### 2.1 Ingest and index a controlled text fixture
+
+- [ ] **Pending. Objective and scope:** Build minimal validated text extraction, bounded chunking/overlap and source metadata; embed deterministically and write a scoped Qdrant projection. Use controlled fixtures, not real uploads.
+- **Prerequisites:** 1.3, 1.4. **Requirements:** FR-KB-002, FR-KB-003, FR-KB-006, FR-RAG-001.
+- **Acceptance:** Valid fixture chunks are indexed with stable references; bad input stays unindexed and a second knowledge base remains excluded.
+- **Verification:** Pytest chunk/validation cases and Qdrant fixture integration with injected embeddings.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Trace a document from bytes to searchable evidence. **Suggested commit:** `feat: index scoped text fixtures`.
+
+#### 2.2 Deliver the shared RAG query MVP
+
+- [ ] **Pending. Objective and scope:** Wire semantic retrieval, LangChain answer generation through substitutes, citation validation, evidence abstention and a minimal FastAPI query contract.
+- **Prerequisites:** 2.1. **Requirements:** FR-CHAT-001, FR-CHAT-004, FR-KB-006, FR-RAG-001, FR-RAG-002, FR-RAG-005, FR-WF-003.
+- **Acceptance:** One deterministic API smoke path ingests, queries and cites eligible evidence; missing evidence abstains, invalid citations are rejected, and failures terminate.
+- **Verification:** Run offline Pytest API-to-Qdrant smoke and provider/citation/failure contracts with captured calls.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Validate a complete grounded RAG path. **Suggested commit:** `feat: deliver deterministic grounded query MVP`.
+
+#### 2.3 Implement approval, metering and request guards
+
+- [ ] **Pending. Objective and scope:** Keep paid mode off by default. Apply 1.2's local Host, Origin and request-binding controls to every paid-capable route before exposure. Add backend-only BYOK, disclosure, scoped approvals, limits, attempt IDs, atomic SQLite reservations, usage reconciliation and pre-persistence redaction.
+- **Prerequisites:** 1.2, 1.3, 1.4. **Requirements:** FR-MODE-002, FR-TRACE-001, FR-TRACE-003, FR-OBS-002, FR-WF-003, NFR-SEC-001, NFR-SEC-002, NFR-COST-001, NFR-PRIV-001, NFR-CI-001, NFR-REL-001.
+- **Acceptance:** Denials send nothing; concurrent attempts cannot oversubscribe; ambiguous sends retain holds; late or duplicate settlements do not double count; sanitized startup/errors/probes do not expose keys or trigger calls.
+- **Verification:** Assert hostile or unbound requests are rejected before job enqueue, reservation or transport. Run fake-price ledger, concurrency, timeout, cancellation, retry and denied-egress tests; review first-call checklist inputs.
+- **Reasoning / API expense:** Extra High / none.
+- **Learning objective:** Make financial admission a backend invariant. **Suggested commit:** `feat: enforce approval and per-attempt spend safeguards`.
+
+#### 2.4 Integrate OpenAI behind the paid boundary
+
+- [ ] **Pending. Objective and scope:** Implement OpenAI embedding and generation adapters, capability validation and normalized usage. Route every send through the gate and disable or explicitly account for SDK retries. Wire opt-in local config.
+- **Prerequisites:** 2.2, 2.3. **Requirements:** FR-MODE-002, FR-RAG-005, FR-TRACE-003, NFR-COST-001, NFR-PRIV-001.
+- **Acceptance:** Fake transport demonstrates embedding and generation through the same pipeline; missing or invalid credentials fail safely without fallback; no paid route bypasses the gate.
+- **Verification:** Run adapter contract and application transport interception tests; review all first-call controls before enabling any external transport.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Integrate a provider without coupling control flow to its SDK. **Suggested commit:** `feat: add gated OpenAI provider adapters`.
+
+#### 2.5 Run an authorized real-provider MVP smoke
+
+- [ ] **Pending. Objective and scope:** After first-call verification, request separate explicit approval for a bounded fixture-only embedding and query; capture observed result, usage, redacted trace and reconciliation evidence.
+- **Prerequisites:** 2.4. **Requirements:** FR-CHAT-001, FR-RAG-005, FR-MODE-002, FR-TRACE-003, NFR-COST-001, NFR-PRIV-001.
+- **Acceptance:** An approved run uses the intended credential/models and cap, produces a grounded answer with eligible citations, and reconciles or records unknown usage; without approval the task stays blocked, not passed.
+- **Verification:** Review the first-call gate and authorization, execute the one bounded smoke procedure, then independently review evidence and expenditure.
+- **Reasoning / API expense:** High / separately authorized paid execution.
+- **Learning objective:** Separate transport proof from model quality evidence. **Suggested commit:** `docs: record authorized MVP provider smoke evidence`.
+
+### Phase 3 — Frontend and knowledge management
+
+#### 3.1 Scaffold the live frontend and adapter
+
+- [ ] **Pending. Objective and scope:** Initialize React, TypeScript and Vite with a locked dependency graph and a typed local API adapter. Add component smoke tests, accessible loading/empty/error states and a Playwright harness.
+- **Prerequisites:** 1.2, 2.2. **Requirements:** NFR-MAINT-001, NFR-TEST-001, NFR-DEPLOY-001, NFR-UX-001.
+- **Acceptance:** The live app connects to local API fixtures; locked build/type checks succeed; no provider keys enter client settings.
+- **Verification:** Run the selected frontend runner, type check, build and a mock-API browser smoke.
+- **Reasoning / API expense:** Medium / none.
+- **Learning objective:** Keep view components independent of transport. **Suggested commit:** `build: initialize typed live frontend`.
+
+#### 3.2 Build chat history, citations and streaming
+
+- [ ] **Pending. Objective and scope:** Add selected-base chat, conversation history, follow-up preparation, feedback, citation/passages, Markdown/code and usage. Implement durable stream status, interruption and cancellation.
+- **Prerequisites:** 3.1, 2.2, 2.3. **Requirements:** FR-CHAT-001, FR-CHAT-002, FR-CHAT-003, FR-CHAT-004, FR-CHAT-005, FR-KB-006, NFR-UX-001, NFR-SEC-001, NFR-SEC-002.
+- **Acceptance:** Chat uses scoped history and evidence, displays safe content and usage, and handles disconnect/cancel without reporting a partial response as complete.
+- **Verification:** Run API event-order and persistence tests; Playwright answer, scope, feedback, preview, cancellation and accessibility cases.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Separate durable request outcomes from browser events. **Suggested commit:** `feat: add scoped streaming chat and citations`.
+
+#### 3.3 Implement upload validation and ingestion lifecycle
+
+- [ ] **Pending. Objective and scope:** Add bounded PDF/TXT/Markdown/HTML parsing, KB creation and inspection, duplicates, metadata, tombstones, staged index switches and recovery. Apply the existing local request guards and safe file handling before exposing the real upload path.
+- **Prerequisites:** 2.1, 2.3, 3.2. **Requirements:** FR-KB-002, FR-KB-003, FR-KB-004, FR-KB-005, FR-KB-006, NFR-SEC-001, NFR-SEC-002, NFR-PRIV-001, NFR-REL-001, NFR-PERF-001.
+- **Acceptance:** Fixture runs cover all supported formats; image-only PDFs fail clearly; partial revisions never activate, failed reindex retains the prior revision, and scoped deletion prevents resurrection.
+- **Verification:** Run upload gate review, parser/resource tests and cross-store fault injection including restart and stale readers, all with fixtures.
+- **Reasoning / API expense:** Extra High / none.
+- **Learning objective:** Design recoverable writes across non-atomic stores. **Suggested commit:** `feat: enforce safe document ingestion lifecycle`.
+
+#### 3.4 Complete knowledge base UI and upload gate
+
+- [ ] **Pending. Objective and scope:** Expose KB selection, upload/status, document/chunk inspection, duplicate feedback, delete and reindex controls. Verify the complete gate before real user data is accepted.
+- **Prerequisites:** 3.3. **Requirements:** FR-KB-002, FR-KB-003, FR-KB-004, FR-KB-005, FR-KB-006, NFR-UX-001, NFR-SEC-002, NFR-PRIV-001.
+- **Acceptance:** Users can manage scoped KBs from UI; errors and statuses are actionable; upload gate passes using synthetic and approved fixtures only.
+- **Verification:** Run Playwright lifecycle smoke and review host/origin, render, parsing, scope and deletion evidence before enabling real uploads.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Make asynchronous lifecycle state visible and actionable. **Suggested commit:** `feat: add knowledge base management UI`.
+
+#### 3.5 Curate the bundled documentation corpus
+
+- [ ] **Pending. Objective and scope:** Acquire pinned real technical sources using a reproducible manifest with digests, licensing and attribution. Package only approved materials; keep fixtures separate and do not send source content to a paid provider here.
+- **Prerequisites:** 3.3. **Requirements:** FR-KB-001, FR-KB-006, NFR-REPRO-001.
+- **Acceptance:** A clean local fixture-backed run can load the eligible versioned corpus; source identities and licenses reconcile and unapproved materials are absent.
+- **Verification:** Review manifests, redistribution decisions and attribution notices; run offline acquisition-integrity and corpus queries with substitutes.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Connect corpus provenance to reproducibility. **Suggested commit:** `data: register the approved versioned demonstration corpus`.
+
+### Phase 4 — Advanced RAG orchestration
+
+#### 4.1 Adopt the baseline LangGraph workflow
+
+- [ ] **Pending. Objective and scope:** Move the shared execution path into typed baseline graph state and nodes; record progress and explicit terminal states, with one deadline and step/attempt guard.
+- **Prerequisites:** 2.2, 2.3. **Requirements:** FR-WF-001, FR-WF-003, FR-RAG-005, FR-TRACE-001, NFR-REL-001.
+- **Acceptance:** The same contract now runs via LangGraph; adequate, insufficient and error paths are finite and traceable; clients do not need a separate pipeline.
+- **Verification:** Run deterministic node/transition tests including timeout, cancellation and retry exhaustion.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Make graph control flow testable independently of inference. **Suggested commit:** `feat: orchestrate baseline RAG with LangGraph`.
+
+#### 4.2 Add keyword and hybrid retrieval
+
+- [ ] **Pending. Objective and scope:** Add a scoped keyword path and reciprocal rank fusion, bounded candidate depth, stable ties, metadata filtering, Top-K and stage-labeled scores.
+- **Prerequisites:** 4.1, 3.3. **Requirements:** FR-RAG-001, FR-RAG-002, FR-KB-006.
+- **Acceptance:** Each strategy runs under the same contract; filters apply before ranking, RRF matches hand calculations, and output respects Top-K.
+- **Verification:** Run deterministic rankings and Qdrant/keyword integration tests on controlled data.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Compare ranked signals without treating scores as probabilities. **Suggested commit:** `feat: add scoped keyword and hybrid ranking`.
+
+#### 4.3 Add corrective retrieval and grading
+
+- [ ] **Pending. Objective and scope:** Introduce optional reranking, relevance grading, token-bounded context selection and scope-preserving rewrites/corrective attempts.
+- **Prerequisites:** 4.2. **Requirements:** FR-RAG-003, FR-RAG-004, FR-WF-002, FR-WF-003.
+- **Acceptance:** A scripted weak-evidence path can recover, while exhausted attempts abstain; filters, exact attempt limits and cost guard still apply.
+- **Verification:** Run ranking/grade fixtures and graph transition tests for correction, timeout and refusal.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Distinguish rank, relevance and answerability. **Suggested commit:** `feat: add bounded corrective retrieval`.
+
+#### 4.4 Verify grounding and buffer checked answers
+
+- [ ] **Pending. Objective and scope:** Add grounding verification and bounded regeneration; emit immediate progress while buffering draft text when verification is enabled.
+- **Prerequisites:** 4.3, 3.2. **Requirements:** FR-WF-002, FR-WF-003, FR-CHAT-002, NFR-UX-001, NFR-REL-001.
+- **Acceptance:** Supported output is marked check-passed, persistent unsupported output abstains, and no rejected draft appears as completed output; operational failures remain distinct.
+- **Verification:** Run graph transition and Playwright streaming tests, including cancel and combined workflow/provider/SDK attempt caps.
+- **Reasoning / API expense:** Extra High / none.
+- **Learning objective:** Reconcile responsive streaming with verification. **Suggested commit:** `feat: gate streamed answers on grounding checks`.
+
+### Phase 5 — AI evaluation engine
+
+#### 5.1 Version and review golden datasets
+
+- [ ] **Pending. Objective and scope:** Define immutable dataset/case manifests, import and manage reviews, and separate development from held-out snapshots. Curate the initial 10–20 meaningful human-reviewed cases as a planning range.
+- **Prerequisites:** 3.5. **Requirements:** FR-EVAL-001, NFR-REPRO-001.
+- **Acceptance:** Reviewed cases have correct source/corpus references and expected answers or abstentions; split and review state are auditable.
+- **Verification:** Run schema/import/reference tests and manually review ground truth and split leakage.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Build trustworthy ground truth independent of models. **Suggested commit:** `feat: version and validate golden evaluation datasets`.
+
+#### 5.2 Implement metrics and batch execution
+
+- [ ] **Pending. Objective and scope:** Run cases through the shared graph, persist outcomes and implement deterministic retrieval/citation and abstention metrics. Implement the real DeepEval judge adapter for semantic assessment through the gated provider transport; use deterministic judge substitutes in standard CI and exercise the real adapter against intercepted transport without paid calls.
+- **Prerequisites:** 5.1, 4.2, 2.3, 2.4. **Requirements:** FR-EVAL-002, FR-EVAL-003, FR-EVAL-004, NFR-COST-001, NFR-CI-001, NFR-REPRO-001.
+- **Acceptance:** Hand-calculated metrics reconcile; semantic support differs from reference validity; labels cannot reach generation; incomplete outcomes are explicit. The production judge path enforces approval, batch and attempt limits, reserves before each send, and reconciles usage without an implicit provider fallback.
+- **Verification:** Run fixture and fake-judge batch tests, then invoke the actual DeepEval integration with controlled transport. Verify denied attempts cause no egress and permitted attempts are metered and reconciled. Close those checks before 5.5 requests live authorization.
+- **Reasoning / API expense:** Extra High / none.
+- **Learning objective:** Separate deterministic measures from judge inference. **Suggested commit:** `feat: run shared-pipeline evaluation batches`.
+
+#### 5.3 Compare and export evaluation results
+
+- [ ] **Pending. Objective and scope:** Persist baseline and candidate manifests, metric thresholds, missingness, regressions and sanitized case reports with comparability checks.
+- **Prerequisites:** 5.2. **Requirements:** FR-EVAL-005, NFR-REPRO-001, NFR-PRIV-001.
+- **Acceptance:** A deliberately regressed case is identified, incompatible runs are flagged, and export matches stored comparable results and versions.
+- **Verification:** Run paired-run/export fixtures including incomplete and incompatible runs.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Interpret paired results without hiding missing data. **Suggested commit:** `feat: compare and export evaluation runs`.
+
+#### 5.4 Build the Core evaluation dashboard
+
+- [ ] **Pending. Objective and scope:** Display totals, denominators, per-case failures, expected/actual answers, retrieved evidence and evidence-linked hypotheses.
+- **Prerequisites:** 5.3, 3.1. **Requirements:** FR-DASH-001, FR-DASH-002, NFR-UX-001.
+- **Acceptance:** Totals reconcile to cases; hypotheses link evidence and missing values are explicit.
+- **Verification:** Run component/browser fixtures for mixed outcomes, case navigation and accessibility.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Make evaluation outcomes diagnosable rather than opaque. **Suggested commit:** `feat: display evaluation diagnostics and history`.
+
+#### 5.5 Calibrate judges and capture real evaluation evidence
+
+- [ ] **Pending. Objective and scope:** After separate approval, calibrate on human-reviewed samples, retain disagreements and tolerances, and run a bounded live baseline/held-out evaluation. Expand toward 50–100 meaningful reviewed cases for the portfolio without making count a substitute for coverage.
+- **Prerequisites:** 5.2, 5.3, 2.4. **Requirements:** FR-EVAL-002, FR-EVAL-003, FR-EVAL-004, FR-EVAL-005, NFR-TEST-001, NFR-REPRO-001.
+- **Acceptance:** Authorized runs retain manifests and labeled measurement limits; judge disagreement and missingness are reviewed. Extend evidence at portfolio acceptance if later scope changes.
+- **Verification:** Before requesting run approval, verify that 5.2 exercised the actual DeepEval adapter and proved authorization, metering and batch limits with intercepted transport. After the authorized run, review human/judge comparisons, baseline provenance and reconciliation.
+- **Reasoning / API expense:** Extra High / separately authorized paid execution.
+- **Learning objective:** Calibrate empirical gates without treating judges as ground truth. **Suggested commit:** `docs: record authorized evaluation and calibration evidence`.
+
+#### 5.6 Add evaluation comparison and quality trends
+
+- [ ] **Pending. Objective and scope:** Expose comparable historical trends and baseline/candidate deltas on top of existing evaluation reports.
+- **Prerequisites:** 5.3, 5.4. **Requirements:** FR-DASH-003, NFR-UX-001.
+- **Acceptance:** Comparable histories show metric changes and regressions; incompatible versions are flagged and never shown as like-for-like.
+- **Verification:** Run UI tests with comparable, incompatible and missing-data histories.
+- **Reasoning / API expense:** Medium / none.
+- **Learning objective:** Visualize change without hiding comparability limits. **Suggested commit:** `feat: display evaluation comparisons and trends`.
+
+### Phase 6 — Observability and analytics
+
+#### 6.1 Complete structured traces and inspection
+
+- [ ] **Pending. Objective and scope:** Extend foundational events to redacted node I/O, passage/rank evidence, routes, rewrites, retries and timings; expose historical trace inspection.
+- **Prerequisites:** 4.1, 3.2, 2.3. **Requirements:** FR-TRACE-001, FR-TRACE-002, FR-TRACE-003, NFR-SEC-001, NFR-PRIV-001.
+- **Acceptance:** Request and trace IDs correlate, stages are inspectable without private reasoning, and diagnostic markers are absent before persistence/export.
+- **Verification:** Run trace fixtures and Playwright inspection; validate baseline data first and repeat on the advanced graph once available.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Observe application decisions without leaking private inputs. **Suggested commit:** `feat: inspect redacted workflow traces`.
+
+#### 6.2 Add usage and performance analytics
+
+- [ ] **Pending. Objective and scope:** Aggregate request counts, error/success and abstention outcomes, latency percentiles, retrieval, retry and provider usage/cost by operation; add historical views and structured log correlation.
+- **Prerequisites:** 6.1, 2.3. **Requirements:** FR-OBS-001, FR-OBS-002, FR-OBS-003, FR-CHAT-005, FR-TRACE-003, NFR-COST-001.
+- **Acceptance:** Fixed datasets reconcile to totals, costs and percentiles; unknowns are not shown as zero and duplicate settlement does not inflate totals.
+- **Verification:** Run hand-calculated aggregation, redacted-log and browser view tests.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Trace financial and operational measurements to source events. **Suggested commit:** `feat: add historical usage and performance analytics`.
+
+#### 6.3 Establish deterministic performance and recovery checks
+
+- [ ] **Pending. Objective and scope:** Create a lightweight Locust workload with substitutes and capture method/environment; exercise resource ceilings, dependency loss and restart recovery.
+- **Prerequisites:** 3.3, 4.2, 6.2. **Requirements:** NFR-PERF-001, NFR-REL-001, NFR-TEST-001.
+- **Acceptance:** Reports identify workload, environment and percentiles; faults terminate safely and recover without partial active state. No unmeasured target is claimed.
+- **Verification:** Run local deterministic load profiles and fault-injection procedures from the test strategy.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Measure service behavior independently of provider variability. **Suggested commit:** `test: cover deterministic load and recovery`.
+
+### Phase 7 — Experimentation and optimization
+
+#### 7.1 Version experiment configuration and index identity
+
+- [ ] **Pending. Objective and scope:** Add effective config versions for chunking, embeddings, retrieval and Top-K, prompts, model, temperature and advanced controls; resolve compatible index revisions or require reindexing.
+- **Prerequisites:** 3.3, 4.4. **Requirements:** FR-EXP-001, FR-EXP-002, NFR-REPRO-001.
+- **Acceptance:** Saved versions round-trip; unsupported options are explicit; index-time changes require compatible revisions and query-time changes do not force a rebuild.
+- **Verification:** Run config/version/provider-capability and reindex integration tests.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Separate index-time and query-time configuration. **Suggested commit:** `feat: version experiment and index configuration`.
+
+#### 7.2 Run and visualize reproducible comparisons
+
+- [ ] **Pending. Objective and scope:** Reuse shared evaluation and RAG runners for baseline/candidate experiments; persist histories, capture comparability metadata, and expose/export side-by-side quality, latency, tokens and cost.
+- **Prerequisites:** 7.1, 5.3, 6.2. **Requirements:** FR-EXP-003, NFR-PERF-001, NFR-REPRO-001.
+- **Acceptance:** Known paired results reconcile in UI and export; incompatible runs are flagged, and recorded settings can be reconstructed.
+- **Verification:** Run deterministic paired-run, comparison and export tests and benchmark protocol review.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Design fair experiments and interpretable trade-offs. **Suggested commit:** `feat: compare versioned RAG experiments`.
+
+#### 7.3 Measure authorized real-model comparisons
+
+- [ ] **Pending. Objective and scope:** Use fixed reviewed data and declared variations to compare baseline and corrective variants or models; capture protocol, quality and cost evidence with independent approval.
+- **Prerequisites:** 7.2, 5.5, 6.3. **Requirements:** FR-EXP-003, FR-EVAL-005, NFR-PERF-001, NFR-REPRO-001, NFR-COST-001.
+- **Acceptance:** A reproducible authorized comparison reports all dimensions and limitations, without assuming Advanced is superior; unknown cost is explicitly reconciled or held.
+- **Verification:** Review comparison protocol and run grant, execute bounded comparisons, then audit report and attempt ledger.
+- **Reasoning / API expense:** High / separately authorized paid execution.
+- **Learning objective:** Interpret measured quality, latency and spend together. **Suggested commit:** `docs: record authorized RAG benchmark comparisons`.
+
+### Phase 8 — Portfolio release
+
+#### 8.1 Harden reproducible local delivery
+
+- [ ] **Pending. Objective and scope:** Finish full Compose and locked setup docs, extend standard CI checks, scan dependencies and credentials, and verify clean setup and local binding.
+- **Prerequisites:** 3.4, 4.2, 5.4, 6.3. **Requirements:** NFR-DEPLOY-001, NFR-CI-001, NFR-SEC-001, NFR-SEC-002, NFR-TEST-001.
+- **Acceptance:** A clean checkout starts the local app and runs deterministic checks without credentials; published local ports and runtime directories obey security boundaries.
+- **Verification:** Run fresh locked setup and Compose smoke, scans, outbound-denial and deterministic CI profiles.
+- **Reasoning / API expense:** High / none.
+- **Learning objective:** Prove deployment without relying on developer machine state. **Suggested commit:** `build: verify locked local delivery and CI`.
+
+#### 8.2 Prepare authentic approved replay evidence
+
+- [ ] **Pending. Objective and scope:** Curate real chat, citations, traces, evaluation and benchmark artifacts. Reuse authorized results or, if needed, separately approve a bounded scripted comparison before interactive experiments ship.
+- **Prerequisites:** 2.5, 3.5, 4.2, 5.5, 6.1. **Requirements:** FR-MODE-001, NFR-COST-002, NFR-PRIV-001, NFR-REPRO-001.
+- **Acceptance:** Each replay asset has actual-run provenance, approved sources and explicit publication review; no secret, private excerpt or fabricated result is included.
+- **Verification:** Inspect source rights, manifests, redaction and recording approval; meter any separately approved capture.
+- **Reasoning / API expense:** High / separately authorized paid execution only if new provider calls are required.
+- **Learning objective:** Distinguish reproducibility, sanitization and publishing approval. **Suggested commit:** `data: curate approved replay evidence`.
+
+#### 8.3 Build, isolate and publish static replay
+
+- [ ] **Pending. Objective and scope:** Implement the separate Vite replay entry and static adapter; verify artifact and network isolation, then publish the explicitly approved build to GitHub Pages.
+- **Prerequisites:** 8.1, 8.2. **Requirements:** FR-MODE-001, NFR-COST-002, NFR-DEPLOY-001, NFR-SEC-001.
+- **Acceptance:** Deployment contains no live adapter, credentials, paid proxy, local artifacts or live uploads; browser flows clearly label replay and load approved static assets only.
+- **Verification:** Run dependency/asset and secret inspection, Playwright network checks, and the public publication gate on the exact deployable build.
+- **Reasoning / API expense:** Extra High / none.
+- **Learning objective:** Verify isolation structurally, not by hiding UI controls. **Suggested commit:** `feat: publish isolated static replay demo`.
+
+#### 8.4 Review and document the portfolio release
+
+- [ ] **Pending. Objective and scope:** Audit Core and Advanced acceptance. After 4.4 and 7.3, refresh replay artifacts with authorized Advanced workflow recordings and the final benchmark comparisons. Repeat 8.2's sanitization and approval and 8.3's isolation checks on the refreshed build before publishing. Prepare README, actual screenshots/diagrams, results, limitations, licensing and the final checklist.
+- **Prerequisites:** 4.4, 5.6, 6.3, 7.3, 8.3. **Requirements:** FR-MODE-001, NFR-COST-002, NFR-PRIV-001, NFR-MAINT-001, NFR-TEST-001, NFR-SEC-001, NFR-SEC-002, NFR-REL-001, NFR-PERF-001, NFR-DEPLOY-001, NFR-CI-001, NFR-REPRO-001.
+- **Acceptance:** Every in-scope requirement has verified release evidence; final security checks pass; the published replay reflects Advanced behavior and final comparisons, with fresh explicit approval. Claims and images match actual behavior and license/attribution review.
+- **Verification:** Audit the release revision and evidence; rerun deterministic release profiles, manifest and secret checks, and Playwright network assertions on the exact refreshed static build.
+- **Reasoning / API expense:** High / separately authorized paid execution only if new capture requires provider calls.
+- **Learning objective:** Make release readiness auditable from claims to evidence. **Suggested commit:** `docs: finalize verified portfolio release`.
+
+## 4. Security and financial dependencies
+
+| Security gate | Dependencies and release rule |
+| --- | --- |
+| Before paid-capable API exposure and the first potentially billable call | Verify 1.2 local Host, Origin and request binding, and 2.3 application of these guards to paid routes before exposing them in 2.4. Verify 2.4 adapter enforcement before 2.5 or any real embedding, generation, judge, validation probe or retry. |
+| Before processing actual user uploads | Verify scoped access, validation, safe rendering, parser/resource bounds, redaction, lifecycle and deletion using 3.2–3.4. Earlier smoke paths use controlled fixtures. Paid embeddings also need the first-call gate. |
+| Before live evaluations | Verify 2.3–2.4 and 5.1–5.2 before 5.5. Require intercepted-transport evidence from the real DeepEval judge adapter, including authorization and metering. Review dataset scope, label isolation, batch/attempt limits and separate run approval. Apply equivalent controls to 7.3 and new paid capture in 8.2 or 8.4. |
+| Before publishing the public demo | Complete 8.1, approve sanitized artifacts and rights in 8.2, and verify the exact static artifact in 8.3 before deploying. No live inference, credentials, paid proxy or local runtime data. |
+| Before final portfolio release | In 8.4 verify security, reproducibility and acceptance on the final revision. Refresh and reapprove recordings after Advanced workflows and final benchmarks; repeat public isolation verification before redeploying. |
+
+Paid mode is disabled by default; a configured key does not authorize it. Standard CI is credential-free and blocks unintended AI traffic. The **$20–$50** development API expenditure and **$0** ongoing public hosting and visitor API expense targets are planning targets, not authorization or guaranteed provider billing limits. Unapproved live activity is blocked, not replaced with fabricated evidence.
+
+## 5. Task format
+
+Section 3 is the working task register. Each task has one stable ID, a checklist status, an objective/scope, prerequisites, requirement IDs, observable acceptance, planned verification, reasoning effort, API expense class, a learning objective and a suggested commit. Task-scoped implementation prompts come later. Where a task spans a UI and backend contract, keep the slice runnable and its verification focused.
+
+Split larger tasks into independently testable subtasks when helpful (for example, 5.2a and 5.2b). Keep the parent ID stable, record inherited or narrowed requirements and prerequisites per subtask, and require all applicable subtask evidence before marking the parent verified.
+
+## 6. Requirements coverage
+
+This matrix maps all 53 IDs. **Partial** identifies an earlier contribution, not verified acceptance; a grouped row may list early tasks applicable to only some IDs. **Full** identifies where to collect evidence against each authoritative criterion. Every mapping is planned. Core and Advanced priorities remain those in the [requirements](REQUIREMENTS.md); tasks in the Advanced phase can satisfy Core criteria. 8.4 audits final evidence rather than substituting for the underlying checks.
+
+| Requirement IDs | Partial coverage | Full acceptance tasks or optional disposition |
+| --- | --- | --- |
+| FR-KB-001 | 2.1 | 3.5 |
+| FR-KB-002, FR-KB-003, FR-KB-004, FR-KB-005, FR-KB-006 | 2.1, 2.2, 3.2 | 3.3, 3.4; 3.5 for bundled scope |
+| FR-KB-007 | — | Optional: public website/repository connectors not selected |
+| FR-CHAT-001, FR-CHAT-002, FR-CHAT-003, FR-CHAT-004, FR-CHAT-005 | 2.2, 4.1 | 3.2; 4.4 retests checked streams |
+| FR-RAG-001, FR-RAG-002 | 2.1, 2.2 | 4.2 |
+| FR-RAG-003, FR-RAG-004 | 4.2 | 4.3 |
+| FR-RAG-005 | 1.4, 2.4 | 2.2; 4.1 preserves integration |
+| FR-WF-001 | 2.2 | 4.1 |
+| FR-WF-002 | 4.3 | 4.4 |
+| FR-WF-003 | 2.2, 2.3 | 4.1; 4.4 retests Advanced bounds |
+| FR-TRACE-001, FR-TRACE-002, FR-TRACE-003 | 2.3, 2.4, 4.1 | 6.1; 6.2 cross-checks aggregation |
+| FR-EVAL-001 | — | 5.1 |
+| FR-EVAL-002, FR-EVAL-003, FR-EVAL-004 | 5.2 | 5.2 deterministic contracts + 5.5 authorized judge/real evidence |
+| FR-EVAL-005 | 5.2 | 5.3; 5.5 supplies real baseline evidence |
+| FR-DASH-001, FR-DASH-002 | 5.3 | 5.4 |
+| FR-DASH-003 | 5.4 | 5.6 |
+| FR-EXP-001, FR-EXP-002 | 3.3, 4.4 | 7.1 |
+| FR-EXP-003 | 8.2 scripted comparison only | 7.2, 7.3 |
+| FR-OBS-001, FR-OBS-002, FR-OBS-003 | 2.3, 6.1 | 6.2 |
+| FR-MODE-001 | 8.2 | 8.3 for Core; 8.4 refreshes and reapproves portfolio replay |
+| FR-MODE-002 | 2.3 | 2.4, with 2.5 to verify real use |
+| FR-MODE-003 | — | Optional: Ollama/local embeddings not selected |
+| NFR-SEC-001, NFR-SEC-002 | 1.2, 2.3 | 3.3, 3.4, 6.1, 8.1, 8.3; final recheck 8.4 |
+| NFR-REL-001 | 1.3, 2.3 | 3.3, 4.1, 6.3; final Advanced recheck 4.4, 8.4 |
+| NFR-PERF-001 | 3.3, 6.2 | 6.3; real-model evidence 7.3 at portfolio |
+| NFR-COST-001 | 2.3 | 2.4, 5.2, 6.2; recheck authorized run evidence |
+| NFR-COST-002 | 8.2 | 8.3 |
+| NFR-PRIV-001 | 2.3 | 2.4, 3.3, 6.1, 8.2, 8.3 |
+| NFR-MAINT-001, NFR-TEST-001 | 0.7, 1.1, 1.4 | 8.1 Core review of architecture and applicable test suites; 8.4 final inventory and evidence |
+| NFR-CI-001 | 1.4 | 5.5, 8.1 |
+| NFR-DEPLOY-001 | 1.1, 1.2, 1.3, 3.1 | 8.1, 8.3 |
+| NFR-REPRO-001 | 3.5, 5.1 | 5.3, 5.5, 8.2 for Core; 7.2, 7.3 for Advanced |
+| NFR-UX-001 | 3.1 | 3.2, 3.4, 5.4, 6.1, 6.2, 8.3; recheck Advanced 4.4, 5.6, 7.2 |
+
+## 7. Development effort and scope management
+
+Planning estimates in engineering hours with Codex assistance. They include implementation, review, tests and routine debugging, not elapsed approval/licensing delays or this completed documentation effort.
+
+| Phase | Tasks | Hours | Main effort |
+| --- | ---: | ---: | --- |
+| 0 — Project foundation | 6 existing + 1 remaining | 2–4 | Remaining review and developer-led initial commit only; prior documentation effort excluded. |
+| 1 — Backend scaffolding | 4 | 8–14 | Locked Python setup, API, local stores and deterministic CI smoke. |
+| 2 — Core RAG engine | 5 | 15–25 | Deterministic vertical slice, first-call controls and separately authorized smoke. |
+| 3 — Frontend and knowledge management | 5 | 18–30 | Scoped UX, safe upload lifecycle and curated corpus. |
+| 4 — Advanced RAG orchestration | 4 | 14–24 | Baseline graph and Core hybrid ranking first; corrective and checked paths next. |
+| 5 — AI evaluation engine | 6 | 17–30 | Reviewed data, metrics, dashboard, calibration and live evidence. |
+| 6 — Observability and analytics | 3 | 10–18 | Historical tracing, usage, diagnostics and performance checks. |
+| 7 — Experimentation and optimization | 3 | 14–24 | Config/index identity, comparisons and real benchmark evidence. |
+| 8 — Portfolio release | 4 | 15–26 | Local reproducibility, approved replay, publication and release review. |
+| **Total remaining** | **35** | **113–195** | Excludes optional features and external waiting time. |
+
+The original **45–77 hours** is not a sound full-portfolio estimate. It can accommodate the deterministic MVP and some early follow-on work if tooling and corpus decisions go smoothly; it does not account for full ingestion recovery, all frontend and evaluation behavior, financial enforcement, and release evidence together. Re-estimate after the first fixture-to-answer slice, then again after index recovery and the first authorized evaluation.
+
+**Critical path:** 0.7 → 1.1 → 1.2 → parallel 1.3 and 1.4 → 2.1 → 2.2. 2.3 can start after the scaffolding branches; both 2.2 and 2.3 must precede 2.4 → separately approved 2.5. Do not block the deterministic result on approval. Full parser/UI lifecycle, graph enhancements, dashboards and experiments can follow without holding up 2.2.
+
+**Largest risks and simplifications:** Cross-store recovery and ambiguous provider billing need targeted fault tests, not distributed infrastructure. Corpus redistribution and human review may dominate elapsed time; start rights checks early without indexing unapproved material. Judge volatility and incompatible runs need recorded snapshots and human judgment. Use one local modular backend, SQLite job/ledger ownership, rebuildable vectors and one RAG runner; rely on bounded fixture profiles and a scripted Core benchmark rather than a second implementation. Model/library compatibility, benchmark workload, and review throughput remain assumptions. Website and GitHub connectors, LangSmith, Ollama/local embeddings and OCR can remain unimplemented; do not remove any Core or Advanced release criteria.
+
+## 8. Progress tracking and definition of done
+
+Keep task checkboxes unchecked until **Verified** and reviewed. Use **Pending**, **In progress**, **Implemented, pending verification**, **Verified**, **Blocked** (record dependency or missing approval), and **Deferred** (record scope decision and affected milestone). Checkpoint partial work without claiming acceptance; deferring an in-scope requirement leaves its release gate open unless scope is explicitly revised.
+
+For each completed or blocked task record: relevant requirement IDs, decision and rationale, commands/procedures and actual results (including skipped or not-run checks), evidence links, software/config revision, actual application API expenditure where known and unknown holds where applicable, unresolved issues and review outcome. Use Git history or a subsequent progress update for commit references; no commit must contain its own hash. Record changes to scope or task ordering with who approved them and impact on milestones. The definition of done is verified applicable acceptance, review of affected security gates, and traceable evidence, not code written or a box checked without evidence.
