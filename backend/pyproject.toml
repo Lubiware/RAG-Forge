@@ -7,6 +7,7 @@ dependencies = [
     "fastapi",
     "pydantic",
     "pydantic-settings",
+    "qdrant-client>=1.20.1,<1.21",
     "uvicorn",
 ]
 
@@ -31,4 +32,7 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--import-mode=importlib"
+addopts = "--import-mode=importlib -m 'not qdrant_integration'"
+markers = [
+    "qdrant_integration: requires the explicitly started local Qdrant container",
+]

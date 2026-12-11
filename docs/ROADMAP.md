@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** Phase 0 and Tasks 1.1–1.2 are verified. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** Phase 0 and Tasks 1.1–1.3 are verified. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -73,10 +73,19 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 1.3 Establish local persistence and Qdrant
 
-- [ ] **Pending. Objective and scope:** Set up Qdrant-only Compose with local binding and persistent storage, plus minimal SQLite schema/migrations and a narrow persistence boundary.
+- [x] **Verified. Objective and scope:** Set up Qdrant-only Compose with local binding and persistent storage, plus minimal SQLite schema migrations and lifespan-managed dependency readiness.
 - **Prerequisites:** 1.2. **Requirements:** NFR-DEPLOY-001, NFR-REL-001, NFR-MAINT-001.
 - **Acceptance:** Qdrant can be reached locally without public exposure; temporary SQLite databases initialize and migrate reproducibly; unavailable dependencies affect readiness safely.
-- **Verification:** Validate Compose configuration; in this later implementation task run a local connectivity check and Pytest temporary-store/migration tests.
+- **Codex automated verification:** Python 3.12.12; offline lock and sync plus Ruff lint and format checks passed. With Qdrant stopped, 36 deterministic tests passed and the integration case was deselected. One opt-in SDK connectivity test passed against real Qdrant 1.20.3 on linux/amd64 using client 1.20.1. SQLite tests verified initialization, migration order, idempotency, rollback, and rejection of newer schemas.
+- **Codex local infrastructure verification:** Docker Compose configuration passed validation; only the HTTP port at `127.0.0.1:6333` was published. SQLite initialized and migration version 1 persisted across an API restart. Health stayed HTTP 200 while readiness went HTTP 200 → 503 → 200 as Qdrant stopped and restarted. In a separate check from the automated connectivity test, an isolated collection's metadata survived container restart on the same named volume. The test collection was removed, both services shut down successfully, and the named volume was retained.
+- **Developer verification:** All 13 reviewed source, test, configuration, and documentation files passed review. The developer independently confirmed all final verification checklist items.
+- **Decisions:** SQLite is authoritative and uses the default rollback journal. A shared readiness deadline bounds HTTP waiting; SQLite's own lock timeout and worker cleanup are independent of request cancellation. Telemetry and SDK discovery are disabled.
+- **Reported application AI API expenditure:** $0. No future security gate is marked satisfied.
+- **Non-blocking follow-up:**
+  - In 1.4, broaden deterministic test network isolation. Monitor shared readiness deadline tests for timing-related flakiness in CI.
+  - As SQLite workloads grow, revisit WAL when concurrency justifies it, preserve explicit transaction ownership and immutable applied migrations, and strengthen cancellation and shutdown handling as operations become more complex.
+  - Before expanding vector operations, validate Qdrant endpoints defensively at the client boundary and use consistent redirect restrictions in future integration clients. Revisit private networking during full application containerization.
+  - During observability development, add sanitized dependency failure logging.
 - **Reasoning / API expense:** High / none.
 - **Learning objective:** Verify local store boundaries without coupling them. **Suggested commit:** `feat: establish local SQLite and Qdrant persistence`.
 

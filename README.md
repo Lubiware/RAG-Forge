@@ -43,7 +43,15 @@ The initial $20–$50 development API budget is a planning target, not authoriza
 
 ## Run the local API
 
-From the repository root, with uv installed:
+With Docker Desktop running and uv installed, start Qdrant from the repository root:
+
+```sh
+docker compose up -d qdrant
+```
+
+The `qdrant` service uses `qdrant/qdrant:v1.20.3` with the locked Python client `1.20.1`. Both are on the [same Qdrant minor release](https://qdrant.tech/documentation/upgrades/). Compose publishes only the HTTP port at `127.0.0.1:6333`, disables telemetry, and keeps storage in the project-scoped `qdrant_storage` named volume. From the root, run `docker compose stop qdrant` to stop it without deleting data.
+
+Start FastAPI in a separate terminal:
 
 ```sh
 cd backend
@@ -51,9 +59,24 @@ uv sync --locked
 uv --offline run --locked uvicorn rag_forge.api:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
-The local API serves `/health`, `/ready`, `/openapi.json`, and interactive docs at `/docs`. Health is independent of readiness. Readiness is currently ready by default because no dependency checks are registered; an unavailable, failed, or timed-out check returns HTTP 503 without diagnostic details.
+The API serves `/health`, `/ready`, `/openapi.json`, and interactive docs at `/docs`. Health returns HTTP 200 while the API is running. Readiness returns HTTP 200 when SQLite and Qdrant are usable, or HTTP 503 without internal details if either check fails or times out. SQLite initialization failure prevents startup; an offline Qdrant server instead makes the running API not ready. No credentials or AI services are needed.
 
-Set `RAG_FORGE_READINESS_TIMEOUT_SECONDS` to adjust the shared readiness deadline (default `1.0`; greater than zero and at most five seconds). Invalid values prevent startup. The API version comes from the installed package metadata. This API needs no credentials, services, or runtime storage.
+| Environment variable | Default and validation |
+| --- | --- |
+| `RAG_FORGE_SQLITE_PATH` | Repository-root `.local/rag-forge.sqlite3` for the checkout, independent of the working directory; installed wheels use `~/.local/share/rag-forge/rag-forge.sqlite3`. Overrides must be absolute file paths. |
+| `RAG_FORGE_QDRANT_URL` | `http://127.0.0.1:6333`. Only plain HTTP to the literal loopback address with an explicit port is accepted; no proxy, credentials, or redirects. |
+| `RAG_FORGE_READINESS_TIMEOUT_SECONDS` | Shared deadline of `1.0` second; greater than zero and at most five seconds. |
+
+SQLite is authoritative; Qdrant is a rebuildable projection. SQLite applies versioned migrations at startup; it uses the default rollback journal for this single-user, short-transaction workload. WAL is deferred until concurrent writes justify it. Local SQLite connections enforce foreign keys and bound lock waits to 100 ms.
+
+From the backend directory after locked sync:
+
+```sh
+uv --offline run --locked pytest
+uv --offline run --locked pytest -m qdrant_integration
+```
+
+The first command needs no container. Run the second only while the local Compose service is running; it checks real SDK connectivity and the server version.
 
 Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose write endpoints. Request binding for sensitive mutations is deferred until such routes exist; this does not satisfy the first-call, upload, or public-release security gates.
 
