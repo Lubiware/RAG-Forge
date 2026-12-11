@@ -4,7 +4,7 @@
 
 RAG Forge is an open-source, domain-agnostic platform for engineering, evaluating, observing, and optimizing retrieval-augmented generation (RAG) systems.
 
-**Status: Active development — project foundation.** The capabilities and stack below are planned, not available features.
+**Status: Active development.** A minimal local API is available; the RAG capabilities below are planned.
 
 ## Objectives
 
@@ -40,6 +40,22 @@ The planned GitHub Pages demo will replay approved recordings of real responses,
 Live functionality is intended to run locally with credentials supplied by the user (bring your own key). Credentials must stay out of the repository and public demo. Standard CI will use deterministic tests and mocked providers rather than paid AI API calls.
 
 The initial $20–$50 development API budget is a planning target, not authorization to spend.
+
+## Run the local API
+
+From the repository root, with uv installed:
+
+```sh
+cd backend
+uv sync --locked
+uv --offline run --locked uvicorn rag_forge.api:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers
+```
+
+The local API serves `/health`, `/ready`, `/openapi.json`, and interactive docs at `/docs`. Health is independent of readiness. Readiness is currently ready by default because no dependency checks are registered; an unavailable, failed, or timed-out check returns HTTP 503 without diagnostic details.
+
+Set `RAG_FORGE_READINESS_TIMEOUT_SECONDS` to adjust the shared readiness deadline (default `1.0`; greater than zero and at most five seconds). Invalid values prevent startup. The API version comes from the installed package metadata. This API needs no credentials, services, or runtime storage.
+
+Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose write endpoints. Request binding for sensitive mutations is deferred until such routes exist; this does not satisfy the first-call, upload, or public-release security gates.
 
 ## License
 

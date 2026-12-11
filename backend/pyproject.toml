@@ -3,7 +3,12 @@ name = "rag-forge"
 version = "0.1.0"
 description = "Backend package for the RAG Forge platform."
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "fastapi",
+    "pydantic",
+    "pydantic-settings",
+    "uvicorn",
+]
 
 [build-system]
 requires = ["uv_build==0.13.13"]
@@ -11,6 +16,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "httpx",
     "pytest",
     "ruff",
 ]

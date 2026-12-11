@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** The developer approved, committed and pushed the Phase 0 foundation. Task 1.1 is verified after developer review and independent verification. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** Phase 0 and Tasks 1.1–1.2 are verified. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -61,10 +61,13 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 1.2 Add the local API and settings
 
-- [ ] **Pending. Objective and scope:** Expose FastAPI health and readiness; add typed Pydantic settings, safe templates and ignored runtime paths. Bind to loopback, establish explicit Host and Origin allowlists, and enforce same-origin/request-binding protections on sensitive browser mutations as routes are introduced.
+- [x] **Verified. Objective and scope:** Expose FastAPI health and readiness with typed Pydantic settings, loopback launch, and explicit Host and Origin allowlists. No environment file or runtime storage is needed. Request binding remains required when sensitive mutations are introduced.
 - **Prerequisites:** 1.1. **Requirements:** NFR-DEPLOY-001, NFR-SEC-001, NFR-MAINT-001.
 - **Acceptance:** Health, readiness and invalid configuration have predictable responses; no keys appear in settings output and probes make no paid calls. Disallowed hosts and origins are rejected; sensitive mutations also require valid request binding, not CORS alone.
-- **Verification:** Pytest API contract and config tests covering host/origin rejection, request binding for mutations, unavailable dependencies and denied provider transport.
+- **Codex verification:** Python 3.12.12; offline uv lock check and locked sync passed; Ruff lint and format checks passed. Pytest measured 14 of 14 passing in 0.55 seconds, including Host/Origin rejection, sanitized and bounded readiness failures, and no outbound network attempts from the probes. Uvicorn on `127.0.0.1:8000` returned HTTP 200 for `/health`, `/ready`, and `/openapi.json` and shut down after testing.
+- **Developer verification:** Independently confirmed the automated checks, local Uvicorn execution, Swagger UI, and the health and readiness endpoints. All five implementation and configuration files passed source review.
+- **Reported application AI API expenditure:** $0. No first-call, upload, or public-release gate is marked satisfied.
+- **Follow-up:** In 1.3, verify a shared readiness deadline across multiple checks and cancellation cleanup. In 1.4, broaden network isolation. In 3.1, add configurable trusted frontend origins. Implement and verify request binding before sensitive operations. As settings and diagnostics expand, verify that logging and serialization sanitize sensitive settings and exception details.
 - **Reasoning / API expense:** Medium / none.
 - **Learning objective:** Separate liveness, readiness and configuration. **Suggested commit:** `feat: add local API health and settings`.
 
