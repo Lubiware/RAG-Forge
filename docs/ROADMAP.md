@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** Foundation documents reviewed in Phase 0.7; final developer review and the initial Git baseline are pending. All implementation tasks and application acceptance checks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** The developer approved, committed and pushed the Phase 0 foundation. Task 1.1 is verified after developer review and independent verification. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -36,10 +36,10 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 0.7 Review and establish the foundation baseline
 
-- [ ] **Pending final developer review and commit. Objective and scope:** Review foundation consistency and repository hygiene, and record the developer's early license selection. Recommend the [MIT License](https://opensource.org/license/mit) for original RAG Forge material: it permits broad reuse and redistribution with notice retention. Third-party corpus content retains its own license and attribution; MIT does not grant redistribution rights to it. Do not add a license file without developer approval.
+- [x] **Verified. Objective and scope:** Review foundation consistency and repository hygiene, and record the developer's early license selection. The developer selected MIT for original RAG Forge material; third-party corpus content retains its own terms and attribution.
 - **Prerequisites:** 0.1, 0.2, 0.3, 0.4, 0.5, 0.6. **Requirements:** NFR-MAINT-001, NFR-TEST-001.
 - **Acceptance:** The developer reviews the foundation, records the license decision, and establishes the initial Git baseline. The baseline commit need not contain its own hash; use Git history or a subsequent progress update.
-- **Verification:** Phase 0.7 reviewed scope and security gates, local links, requirement and task IDs, whitespace, ignore rules and candidate files for secret patterns. Developer approval and the initial commit are not yet verified.
+- **Verification:** Phase 0.7 reviewed scope and security gates, local links, requirement and task IDs, whitespace, ignore rules and candidate files for secret patterns. The developer confirmed approval and push of the foundation; local Git shows baseline commit `778cfc8`.
 - **Reasoning / API expense:** Medium / none.
 - **Learning objective:** Review a traceable planning baseline. **Suggested commit:** `docs: establish RAG Forge foundation`.
 
@@ -47,10 +47,15 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 1.1 Initialize the backend toolchain
 
-- [ ] **Pending. Objective and scope:** Set up a minimal Python 3.12 package with uv, Ruff, Pytest and a committed lockfile. Review compatibility; add dependencies only when the current slice needs them.
+- [x] **Verified. Objective and scope:** Set up a minimal Python 3.12 package with uv, Ruff, Pytest and a versionable lockfile. Review compatibility; add dependencies only when the current slice needs them.
 - **Prerequisites:** 0.7. **Requirements:** NFR-MAINT-001, NFR-DEPLOY-001.
 - **Acceptance:** A fresh locked environment resolves and runs lint and a basic test; no speculative packages are scaffolded.
-- **Verification:** Run locked uv sync, Ruff and Pytest using the project configuration established here.
+- **Verification:** Developer review and independent verification confirmed Python 3.12.12 and the correct package filename, [`__init__.py`](../backend/src/rag_forge/__init__.py). The developer reviewed and approved [`pyproject.toml`](../backend/pyproject.toml) and [`test_package.py`](../backend/tests/test_package.py). Initial verification also confirmed the installed package import and that Git ignores the environment and caches. No application AI API expenditure was reported.
+  - `uv --offline lock --check` — passed.
+  - `uv --offline sync --locked` — passed.
+  - `uv --offline run --locked ruff check .` — passed.
+  - `uv --offline run --locked ruff format --check .` — passed.
+  - `uv --offline run --locked pytest -v` — 1 of 1 tests passed in 0.01 seconds.
 - **Reasoning / API expense:** Medium / none.
 - **Learning objective:** Build a reproducible Python toolchain. **Suggested commit:** `build: initialize locked Python backend`.
 
