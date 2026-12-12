@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** Phase 0 and Tasks 1.1–1.3 are verified. Task 1.4 is implemented, pending developer review and the first remote CI run. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** Phases 0 and 1 are complete, with Tasks 1.1–1.4 verified. Phase 2 and subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -91,10 +91,13 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 1.4 Introduce deterministic providers and CI smoke
 
-- [ ] **Implemented, pending developer review. Objective and scope:** Add async embedding/generation contracts and explicit fixture substitutes, a test-process network guard, and locked, credential-free backend CI.
+- [x] **Verified. Objective and scope:** Add async embedding/generation contracts and explicit fixture substitutes, a test-process network guard, and locked, credential-free backend CI.
 - **Prerequisites:** 1.1, 1.2. **Requirements:** FR-RAG-005, NFR-TEST-001, NFR-CI-001.
 - **Acceptance:** Substitutes satisfy typed contracts; standard checks pass without AI keys, and a controlled unexpected outbound attempt is denied and surfaced.
-- **Verification:** Python 3.12.12; offline lock check, locked sync, and Ruff lint/format passed. With Qdrant stopped, 48 deterministic tests passed and one integration test was deselected. Child pytest regressions verified collection and default-profile denials, the narrow integration allowlist, and failure even when denials are caught. The explicit Qdrant integration rerun passed against the real Compose service (1 passed); the service was stopped afterward and its named volume retained. Workflow YAML and job settings passed local validation; remote GitHub Actions verification remains pending. No dependencies or AI API expenditure were added.
+- **Source review:** All 10 changed files passed consolidated source review and network policy follow-up review.
+- **Local verification:** Python 3.12.12; offline lock check, locked sync, and Ruff lint/format passed. With Qdrant stopped, 48 deterministic tests passed and one integration test was deselected. Child pytest regressions verified network denials during collection and test execution, reporting even when denials are caught, and the restricted Qdrant loopback TCP destination. One real Qdrant integration test passed against the Compose service; the service was stopped afterward and its named volume retained. Workflow YAML and job settings passed local validation.
+- **Remote verification:** [GitHub pull request #1](https://github.com/Lubiware/RAG-Forge/pull/1) triggered the first remote [Backend verification workflow run](https://github.com/Lubiware/RAG-Forge/actions/runs/48936271393). All steps passed, including locked dependency installation, Ruff lint, Ruff formatting, and deterministic test execution.
+- **Dependencies and reported application AI API expenditure:** No new dependencies; $0.
 - **Limitations:** The Python audit guard covers pytest collection and guarded test execution, not earlier pytest/plugin startup, initial conftest imports, native code that bypasses the hook, or arbitrary subprocesses. Only explicit integration tests may connect to their validated Qdrant loopback TCP destination. No future security gate is marked satisfied.
 - **Reasoning / API expense:** Medium / none.
 - **Learning objective:** Make inference dependencies replaceable and testable. **Suggested commit:** `test: add deterministic providers and CI smoke`.
