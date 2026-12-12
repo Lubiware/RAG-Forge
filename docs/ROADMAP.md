@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** Phase 0 and Tasks 1.1–1.3 are verified. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** Phase 0 and Tasks 1.1–1.3 are verified. Task 1.4 is implemented, pending developer review and the first remote CI run. Subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -91,10 +91,11 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 1.4 Introduce deterministic providers and CI smoke
 
-- [ ] **Pending. Objective and scope:** Define narrow embedding/generation contracts with fixture substitutes. Add a small locked, credential-free PR smoke profile with provider egress denied during tests.
+- [ ] **Implemented, pending developer review. Objective and scope:** Add async embedding/generation contracts and explicit fixture substitutes, a test-process network guard, and locked, credential-free backend CI.
 - **Prerequisites:** 1.1, 1.2. **Requirements:** FR-RAG-005, NFR-TEST-001, NFR-CI-001.
 - **Acceptance:** Substitutes satisfy typed contracts; standard checks pass without AI keys, and a controlled unexpected outbound attempt is denied and surfaced.
-- **Verification:** Run provider contract tests, inspect CI permissions and run a credential-free CI smoke profile.
+- **Verification:** Python 3.12.12; offline lock check, locked sync, and Ruff lint/format passed. With Qdrant stopped, 46 deterministic tests passed and the real Qdrant test was deselected and not rerun. The focused provider/network run passed all 10 tests, including a child Pytest run that reported a caught network denial as a test error. Workflow YAML and job settings passed local validation; the first remote GitHub Actions run is pending until the developer pushes. No dependencies or AI API expenditure were added.
+- **Limitations:** The socket audit guard covers Python test execution, not native code or arbitrary subprocesses. The explicitly selected Qdrant profile permits only its validated loopback destination. No future security gate is marked satisfied.
 - **Reasoning / API expense:** Medium / none.
 - **Learning objective:** Make inference dependencies replaceable and testable. **Suggested commit:** `test: add deterministic providers and CI smoke`.
 

@@ -78,6 +78,21 @@ uv --offline run --locked pytest -m qdrant_integration
 
 The first command needs no container. Run the second only while the local Compose service is running; it checks real SDK connectivity and the server version.
 
+## Backend checks
+
+The [provider interfaces](backend/src/rag_forge/providers/contracts.py) define async document/query embeddings and typed message-based generation. For tests and controlled development, explicitly inject the [deterministic substitutes](backend/src/rag_forge/providers/deterministic.py): embeddings look up known vectors, and generation consumes scripted responses and captures requests. These fixtures use no credentials, are not a live-provider fallback, and do not measure model quality or usage.
+
+From the backend directory, run the same checks as the [backend CI workflow](.github/workflows/backend.yml):
+
+```sh
+uv sync --locked
+uv --offline run --locked ruff check .
+uv --offline run --locked ruff format --check .
+uv --offline run --locked pytest
+```
+
+CI runs on relevant pushes to main and pull requests, without Docker or AI credentials. During tests, Python's socket audit hook denies connection, DNS, and datagram attempts by default and fails a test even if it catches the denial. HTTPX in-process transports and SQLite still work. Only the explicitly selected Qdrant integration profile can connect to the configured IPv4 loopback port. This is a Python-process safeguard, not an OS sandbox: it does not restrict native code that bypasses Python sockets or arbitrary subprocesses. Dependency installation occurs separately from the offline checks.
+
 Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose write endpoints. Request binding for sensitive mutations is deferred until such routes exist; this does not satisfy the first-call, upload, or public-release security gates.
 
 ## License
