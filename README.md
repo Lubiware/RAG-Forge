@@ -91,7 +91,9 @@ uv --offline run --locked ruff format --check .
 uv --offline run --locked pytest
 ```
 
-CI runs on relevant pushes to main and pull requests, without Docker or AI credentials. During tests, Python's socket audit hook denies connection, DNS, and datagram attempts by default and fails a test even if it catches the denial. HTTPX in-process transports and SQLite still work. Only the explicitly selected Qdrant integration profile can connect to the configured IPv4 loopback port. This is a Python-process safeguard, not an OS sandbox: it does not restrict native code that bypasses Python sockets or arbitrary subprocesses. Dependency installation occurs separately from the offline checks.
+CI runs on relevant pushes to main and pull requests, without Docker or AI credentials. During pytest collection (including test-module imports) and guarded test execution, Python's socket audit hook denies connection, DNS, and datagram attempts by default and reports denials even when caught. HTTPX in-process transports, SQLite, and asyncio still work. A local IPv6 ephemeral bind is allowed for urllib3's capability check; it sends no traffic. Only explicitly selected Qdrant integration tests may open TCP connections to the configured IPv4 loopback port; collection never gets that exception.
+
+This is not an OS sandbox. It does not cover pytest and plugin startup before the collection hook, including initial conftest imports, or native code and subprocesses that bypass the Python hook. Dependency installation occurs separately from the offline checks.
 
 Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose write endpoints. Request binding for sensitive mutations is deferred until such routes exist; this does not satisfy the first-call, upload, or public-release security gates.
 
