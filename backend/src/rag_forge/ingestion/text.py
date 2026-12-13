@@ -6,7 +6,7 @@ MAX_BYTES = 65_536
 MAX_CHARACTERS = 32_768
 MAX_CHUNKS = 128
 MAX_CHUNK_SIZE = 4096
-CHUNKING_VERSION = "lf-codepoints-v1"
+CHUNKING_VERSION = "lf-codepoints-v2"
 
 
 class FixtureError(ValueError):
@@ -63,13 +63,14 @@ def extract_text(fixture: TextFixture) -> str:
 def chunk_text(text: str, config: Chunking) -> tuple[Passage, ...]:
     """Use half-open offsets into the normalized Unicode text."""
     passages = []
-    start = 0
-    while start < len(text):
-        if len(passages) == MAX_CHUNKS:
+    step = config.size - config.overlap
+    for window, start in enumerate(range(0, len(text), step)):
+        if window == MAX_CHUNKS:
             raise FixtureError("Fixture chunk limit exceeded")
         end = min(start + config.size, len(text))
-        passages.append(Passage(start, end, text[start:end]))
+        value = text[start:end]
+        if value.strip():
+            passages.append(Passage(start, end, value))
         if end == len(text):
             break
-        start = end - config.overlap
     return tuple(passages)

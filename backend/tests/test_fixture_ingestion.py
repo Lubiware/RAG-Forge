@@ -1,9 +1,11 @@
+import asyncio
 import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
+from rag_forge.ingestion import service as fixture_service
 from rag_forge.ingestion.models import IndexProfile, PointRef
 from rag_forge.ingestion.service import FixtureIndexingError, FixtureIngestion
 from rag_forge.ingestion.text import (
@@ -39,6 +41,164 @@ class IndexStub:
     def __init__(self) -> None:
         self.write_and_verify = AsyncMock()
         self.rank = AsyncMock(return_value=())
+
+
+async def test_blank_windows_are_not_embedded_or_published(
+    sqlite: SQLiteStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metadata = FixtureStore(sqlite)
+    base = metadata.create_knowledge_base()
+    index = IndexStub()
+    embedder = DeterministicEmbeddingProvider({" A  ": (1, 0), "  B ": (0, 1)})
+    embed = AsyncMock(wraps=embedder.embed_documents)
+    monkeypatch.setattr(embedder, "embed_documents", embed)
+    service = FixtureIngestion(metadata, index, embedder)
+    fixture = TextFixture(" \t\n  A  \u2003     B   ".encode(), "source", "fixture.txt")
+
+    revision = await service.ingest(base, fixture, Chunking(4, 0))
+
+    embed.assert_awaited_once_with((" A  ", "  B "))
+    _, points = index.write_and_verify.call_args.args
+    assert tuple(ref for ref, _ in points) == tuple(
+        chunk.ref for chunk in revision.chunks
+    )
+    assert len(points) == 2
+    with sqlite.connect() as connection:
+        assert connection.execute(
+            """SELECT ordinal, start_offset, end_offset, text
+               FROM fixture_chunks ORDER BY ordinal"""
+        ).fetchall() == [(0, 4, 8, " A  "), (1, 12, 16, "  B ")]
+        assert connection.execute("SELECT state FROM fixture_revisions").fetchall() == [
+            ("ready",)
+        ]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "late result", "caller cancellation"])
+async def test_stalled_document_embedding_cleans_up_without_publication(
+    sqlite: SQLiteStore,
+    embedder: DeterministicEmbeddingProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    metadata = FixtureStore(sqlite)
+    index = IndexStub()
+    base = metadata.create_knowledge_base()
+    service = FixtureIngestion(metadata, index, embedder)
+    entered = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def stall(_texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if outcome == "late result":
+                return ((1, 0),)
+            raise
+        finally:
+            cleaned_up.set()
+        raise AssertionError("The stalled provider should not complete")
+
+    # A zero-second test deadline fires on the next loop turn, not before entry.
+    cancel = outcome == "caller cancellation"
+    monkeypatch.setattr(
+        fixture_service, "EMBEDDING_TIMEOUT_SECONDS", 10 if cancel else 0
+    )
+    monkeypatch.setattr(embedder, "embed_documents", stall)
+    if cancel:
+        task = asyncio.create_task(service.ingest(base, EXAMPLE))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    else:
+        with pytest.raises(FixtureIndexingError, match="^Fixture embedding failed$"):
+            await service.ingest(base, EXAMPLE)
+
+    assert entered.is_set() and cleaned_up.is_set()
+    index.write_and_verify.assert_not_called()
+    with sqlite.connect() as connection:
+        expected = "staged" if cancel else "failed"
+        assert connection.execute("SELECT state FROM fixture_revisions").fetchall() == [
+            (expected,)
+        ]
+
+
+async def test_stalled_query_embedding_cleans_up_without_ranking(
+    sqlite: SQLiteStore,
+    embedder: DeterministicEmbeddingProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metadata = FixtureStore(sqlite)
+    index = IndexStub()
+    base = metadata.create_knowledge_base()
+    service = FixtureIngestion(metadata, index, embedder)
+    await service.ingest(base, EXAMPLE)
+    cleaned_up = asyncio.Event()
+
+    async def stall(_text: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned_up.set()
+
+    monkeypatch.setattr(fixture_service, "EMBEDDING_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(embedder, "embed_query", stall)
+    with pytest.raises(FixtureIndexingError, match="^Fixture inspection failed$"):
+        await service.inspect(base, "query")
+
+    assert cleaned_up.is_set()
+    index.rank.assert_not_called()
+
+
+async def test_concurrent_duplicate_does_not_embed_and_later_reuses_ready_revision(
+    sqlite: SQLiteStore,
+    embedder: DeterministicEmbeddingProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metadata = FixtureStore(sqlite)
+    base = metadata.create_knowledge_base()
+    index = IndexStub()
+    service = FixtureIngestion(metadata, index, embedder)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    embed_documents = embedder.embed_documents
+
+    async def hold(texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
+        entered.set()
+        await release.wait()
+        return await embed_documents(texts)
+
+    embed = AsyncMock(side_effect=hold)
+    monkeypatch.setattr(embedder, "embed_documents", embed)
+    monkeypatch.setattr(fixture_service, "EMBEDDING_TIMEOUT_SECONDS", 15)
+    first = asyncio.create_task(service.ingest(base, EXAMPLE))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        with pytest.raises(FixtureError, match="active or interrupted"):
+            await asyncio.wait_for(service.ingest(base, EXAMPLE), timeout=5)
+        embed.assert_awaited_once_with(("abc",))
+        index.write_and_verify.assert_not_called()
+        with sqlite.connect() as connection:
+            assert connection.execute(
+                "SELECT state FROM fixture_revisions"
+            ).fetchall() == [("staged",)]
+    finally:
+        release.set()
+        published = await first
+
+    repeated = await service.ingest(base, EXAMPLE)
+    assert repeated.already_ready
+    assert repeated.revision_id == published.revision_id
+    embed.assert_awaited_once()
+    index.write_and_verify.assert_awaited_once()
+    with sqlite.connect() as connection:
+        assert connection.execute(
+            "SELECT id, state FROM fixture_revisions"
+        ).fetchall() == [(published.revision_id, "ready")]
 
 
 @pytest.fixture

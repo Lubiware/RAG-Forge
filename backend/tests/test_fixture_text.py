@@ -3,6 +3,7 @@ import pytest
 from rag_forge.ingestion.text import (
     MAX_BYTES,
     MAX_CHARACTERS,
+    MAX_CHUNKS,
     Chunking,
     FixtureError,
     Passage,
@@ -51,3 +52,22 @@ def test_chunk_count_limit() -> None:
     assert len(chunk_text("x" * 128, Chunking(1, 0))) == 128
     with pytest.raises(FixtureError, match="chunk limit"):
         chunk_text("x" * 129, Chunking(1, 0))
+
+
+def test_blank_windows_keep_neighboring_text_and_original_offsets() -> None:
+    text = " \t\n  A  \u2003     B   "
+    expected = (Passage(4, 8, " A  "), Passage(12, 16, "  B "))
+
+    assert chunk_text(text, Chunking(4, 0)) == expected
+    assert all(
+        text[passage.start : passage.end] == passage.text for passage in expected
+    )
+
+
+def test_blank_windows_count_toward_work_limit() -> None:
+    config = Chunking(1, 0)
+    assert chunk_text(" " * (MAX_CHUNKS - 1) + "x", config) == (
+        Passage(MAX_CHUNKS - 1, MAX_CHUNKS, "x"),
+    )
+    with pytest.raises(FixtureError, match="chunk limit"):
+        chunk_text(" " * MAX_CHUNKS + "x", config)

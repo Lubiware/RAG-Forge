@@ -21,6 +21,8 @@ from rag_forge.ingestion.text import (
 from rag_forge.persistence.fixtures import FixtureStore
 from rag_forge.providers.contracts import EmbeddingProvider, Vector
 
+EMBEDDING_TIMEOUT_SECONDS = 1.0
+
 
 class FixtureIndex(Protocol):
     @property
@@ -91,9 +93,12 @@ class FixtureIngestion:
 
         step = "embedding"
         try:
-            vectors = await self._embedder.embed_documents(
-                tuple(chunk.passage.text for chunk in revision.chunks)
-            )
+            async with asyncio.timeout(EMBEDDING_TIMEOUT_SECONDS) as deadline:
+                vectors = await self._embedder.embed_documents(
+                    tuple(chunk.passage.text for chunk in revision.chunks)
+                )
+            if deadline.expired():
+                raise TimeoutError
             if self._profile() != profile or len(vectors) != len(revision.chunks):
                 raise FixtureError("Embedding batch does not match the staged profile")
             points = tuple(
@@ -132,7 +137,10 @@ class FixtureIngestion:
             return ()
 
         try:
-            vector = await self._embedder.embed_query(query)
+            async with asyncio.timeout(EMBEDDING_TIMEOUT_SECONDS) as deadline:
+                vector = await self._embedder.embed_query(query)
+            if deadline.expired():
+                raise TimeoutError
             if self._profile() != profile:
                 raise FixtureError("Query embedding profile changed")
             refs = await self._index.rank(
