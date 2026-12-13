@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** Phases 0 and 1 are complete, with Tasks 1.1–1.4 verified. Phase 2 and subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** Phases 0 and 1 are complete, with Tasks 1.1–1.4 verified. Task 2.1 is implemented, pending developer review. Task 2.2 and subsequent tasks remain pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -106,10 +106,11 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 2.1 Ingest and index a controlled text fixture
 
-- [ ] **Pending. Objective and scope:** Build minimal validated text extraction, bounded chunking/overlap and source metadata; embed deterministically and write a scoped Qdrant projection. Use controlled fixtures, not real uploads.
+- [ ] **Implemented, pending developer review. Objective and scope:** Build validated fixture text extraction, bounded overlapping chunks, authoritative SQLite metadata, and a scoped Qdrant projection with injected deterministic embeddings. No upload route or general retrieval pipeline.
 - **Prerequisites:** 1.3, 1.4. **Requirements:** FR-KB-002, FR-KB-003, FR-KB-006, FR-RAG-001.
 - **Acceptance:** Valid fixture chunks are indexed with stable references; bad input stays unindexed and a second knowledge base remains excluded.
-- **Verification:** Pytest chunk/validation cases and Qdrant fixture integration with injected embeddings.
+- **Local verification:** Python 3.12.12, offline lock check and locked sync, Ruff lint and formatting passed. With Qdrant stopped, 40 focused tests and 81 default tests passed (two integration tests deselected). Compose configuration passed validation and both explicit Qdrant tests passed, including isolation before top-K ranking, staged exclusion and idempotence. The test collection was removed and Qdrant stopped with the named volume retained. No new dependencies or application AI API expenditure; remote CI has not been run for this change.
+- **Limits:** Migration v2 preserves v1. SQLite publishes only after Qdrant acknowledges and verifies the staged projection; failed attempts permit one retry with a fresh revision, interrupted staged work stays invisible, and changed profiles or chunking require later lifecycle work. These checks cover only the fixture path, not full requirements or future security gates.
 - **Reasoning / API expense:** High / none.
 - **Learning objective:** Trace a document from bytes to searchable evidence. **Suggested commit:** `feat: index scoped text fixtures`.
 

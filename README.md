@@ -76,7 +76,21 @@ uv --offline run --locked pytest
 uv --offline run --locked pytest -m qdrant_integration
 ```
 
-The first command needs no container. Run the second only while the local Compose service is running; it checks real SDK connectivity and the server version.
+The first command needs no container. Run the second only while the local Compose service is running; it checks SDK connectivity, the server version, and scoped indexing in a temporary fixture collection.
+
+## Controlled fixture ingestion
+
+The backend can ingest explicitly supplied UTF-8 `text/plain` fixtures through the [fixture ingestion service](backend/src/rag_forge/ingestion/service.py), not through HTTP. It uses injected deterministic vectors, temporary or local SQLite metadata, and an explicitly named Qdrant fixture collection. To run the credential-free smoke checks, run these from the backend directory after locked sync:
+
+```sh
+uv --offline run --locked pytest tests/test_fixture_text.py tests/test_fixture_ingestion.py tests/test_sqlite.py
+# With the local Qdrant Compose service running:
+uv --offline run --locked pytest -m qdrant_integration
+```
+
+- **Text and locators:** Input is limited to 64 KiB and 32,768 normalized Unicode code points. Decode UTF-8 strictly and convert CRLF and CR to LF; otherwise preserve text. `lf-codepoints-v1` uses fixed-size windows (default 512 code points, overlap 64; maximum size 4,096) and at most 128 chunks. Chunk locators are half-open offsets into normalized text, not byte offsets or model tokens. Display filenames are never interpreted as paths.
+- **Identity and publication:** SQLite records the original-byte SHA-256 digest per knowledge base, source metadata, and opaque document and revision IDs. Ordinal-based UUIDv5 chunk IDs also serve as Qdrant point IDs. SQLite publishes a revision only after Qdrant acknowledges the write and the staged IDs and payloads match. Qdrant stores normalized cosine vectors and identifiers, not passage text. A bounded inspection filters by knowledge base and SQLite-ready revisions before ranking, then checks the selected references in SQLite again.
+- **Current limits:** A base is bound to its first collection/model/dimension profile; use a distinct model ID when fixture vectors change. Identical bytes and effective configuration reuse the ready revision and its original source metadata. A recorded failure allows one retry with a new revision; an interrupted staged revision fails closed. Changed configuration, missing-projection repair, and production reindexing or deletion need later lifecycle work. This is not real upload support, model-quality evidence, or the complete retrieval service.
 
 ## Backend checks
 

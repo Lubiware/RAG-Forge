@@ -20,11 +20,17 @@ def test_initialize_is_persistent_and_idempotent(tmp_path: Path) -> None:
     with reopened.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations"
-        ).fetchall() == [(1,)]
+        ).fetchall() == [(1,), (2,)]
         assert connection.execute("PRAGMA busy_timeout").fetchone() == (100,)
         assert connection.execute(
             "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
-        ).fetchall() == [("schema_migrations",)]
+        ).fetchall() == [
+            ("fixture_chunks",),
+            ("fixture_documents",),
+            ("fixture_revisions",),
+            ("knowledge_bases",),
+            ("schema_migrations",),
+        ]
 
 
 def test_migration_order_and_atomic_rollback(
@@ -44,7 +50,7 @@ def test_migration_order_and_atomic_rollback(
     with store.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations"
-        ).fetchall() == [(1,)]
+        ).fetchall() == [(1,), (2,)]
         assert (
             connection.execute(
                 "SELECT name FROM sqlite_schema WHERE name = ?", ("marker",)
@@ -60,7 +66,7 @@ def test_migration_order_and_atomic_rollback(
     with store.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,), (3,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,)]
         assert connection.execute("SELECT value FROM marker").fetchall() == [
             ("migrated",)
         ]
@@ -70,11 +76,33 @@ def test_rejects_newer_schema(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "test.sqlite3")
     store.initialize()
     with store.connect() as connection:
-        connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (2,))
+        connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (3,))
 
     assert not store.ready()
     with pytest.raises(RuntimeError, match="Unsupported newer SQLite schema"):
         store.initialize()
+
+
+def test_upgrade_v1_preserves_history_and_existing_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "v1.sqlite3")
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite, "MIGRATIONS", sqlite.MIGRATIONS[:1])
+        store.initialize()
+        with store.connect() as connection:
+            connection.execute("CREATE TABLE prior_data (value TEXT)")
+            connection.execute("INSERT INTO prior_data VALUES (?)", ("preserve me",))
+
+    store.initialize()
+    store.initialize()
+    with store.connect() as connection:
+        assert connection.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [(1,), (2,)]
+        assert connection.execute("SELECT value FROM prior_data").fetchone() == (
+            "preserve me",
+        )
 
 
 def test_connection_enforces_foreign_keys_and_rolls_back_on_close(

@@ -7,7 +7,51 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 
 LOCK_TIMEOUT_SECONDS = 0.1
-MIGRATIONS = (("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)",),)
+MIGRATIONS = (
+    ("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)",),
+    (
+        """CREATE TABLE knowledge_bases (
+            id TEXT PRIMARY KEY NOT NULL,
+            collection TEXT,
+            model_id TEXT,
+            dimensions INTEGER,
+            CHECK ((collection IS NULL AND model_id IS NULL AND dimensions IS NULL)
+                OR (collection IS NOT NULL AND model_id IS NOT NULL
+                    AND dimensions IS NOT NULL AND dimensions > 0))
+        )""",
+        """CREATE TABLE fixture_documents (
+            id TEXT PRIMARY KEY NOT NULL,
+            knowledge_base_id TEXT NOT NULL REFERENCES knowledge_bases(id),
+            digest TEXT NOT NULL CHECK (length(digest) = 64),
+            source_id TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            media_type TEXT NOT NULL CHECK (media_type = 'text/plain'),
+            extraction_status TEXT NOT NULL CHECK (extraction_status = 'extracted'),
+            UNIQUE (knowledge_base_id, digest)
+        )""",
+        """CREATE TABLE fixture_revisions (
+            id TEXT PRIMARY KEY NOT NULL,
+            document_id TEXT NOT NULL REFERENCES fixture_documents(id),
+            attempt INTEGER NOT NULL CHECK (attempt IN (1, 2)),
+            state TEXT NOT NULL CHECK (state IN ('staged', 'ready', 'failed')),
+            chunking_version TEXT NOT NULL,
+            chunk_size INTEGER NOT NULL CHECK (chunk_size > 0),
+            overlap INTEGER NOT NULL CHECK (overlap >= 0 AND overlap < chunk_size),
+            UNIQUE (document_id, attempt)
+        )""",
+        """CREATE UNIQUE INDEX one_live_fixture_revision
+            ON fixture_revisions (document_id) WHERE state IN ('staged', 'ready')""",
+        """CREATE TABLE fixture_chunks (
+            id TEXT PRIMARY KEY NOT NULL,
+            revision_id TEXT NOT NULL REFERENCES fixture_revisions(id),
+            ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+            start_offset INTEGER NOT NULL CHECK (start_offset >= 0),
+            end_offset INTEGER NOT NULL CHECK (end_offset > start_offset),
+            text TEXT NOT NULL CHECK (length(text) > 0),
+            UNIQUE (revision_id, ordinal)
+        )""",
+    ),
+)
 
 
 class SQLiteStore:
