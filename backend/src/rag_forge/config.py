@@ -17,6 +17,13 @@ def default_sqlite_path() -> Path:
     return Path.home() / ".local" / "share" / "rag-forge" / "rag-forge.sqlite3"
 
 
+def validate_qdrant_url(url: str) -> str:
+    match = fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", url)
+    if match is None or not 1 <= int(match[1]) <= 65535:
+        raise ValueError("Qdrant requires an HTTP URL at 127.0.0.1 with a port")
+    return f"http://127.0.0.1:{int(match[1])}"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="RAG_FORGE_",
@@ -40,7 +47,4 @@ class Settings(BaseSettings):
     @field_validator("qdrant_url")
     @classmethod
     def require_loopback_qdrant_url(cls, url: str) -> str:
-        match = fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", url)
-        if match is None or not 1 <= int(match[1]) <= 65535:
-            raise ValueError("Qdrant requires an HTTP URL at 127.0.0.1 with a port")
-        return f"http://127.0.0.1:{int(match[1])}"
+        return validate_qdrant_url(url)
