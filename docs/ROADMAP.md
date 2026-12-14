@@ -1,6 +1,6 @@
 # RAG Forge — Implementation Roadmap
 
-**Status:** Phases 0 and 1 are complete, with Tasks 1.1–1.4 verified. Task 2.1 is verified. Phase 2 remains open; Task 2.2 and subsequent tasks are pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
+**Status:** Phases 0 and 1 are complete, with Tasks 1.1–1.4 verified. Task 2.1 is verified. Task 2.2 is implemented, pending developer review and remote CI verification. Phase 2 remains open; Task 2.3 and subsequent tasks are pending. [Requirements](REQUIREMENTS.md) govern scope; [architecture](ARCHITECTURE.md), [test strategy](TEST_STRATEGY.md) and [security](SECURITY.md) govern design, verification and gates. Preserve the domain-agnostic positioning in the [README](../README.md) and follow [repository instructions](../AGENTS.md).
 
 ## 1. Implementation principles
 
@@ -119,10 +119,11 @@ Foundation artifacts reviewed for positioning, scope, architecture, verification
 
 #### 2.2 Deliver the shared RAG query MVP
 
-- [ ] **Pending. Objective and scope:** Wire semantic retrieval, LangChain answer generation through substitutes, citation validation, evidence abstention and a minimal FastAPI query contract.
+- [ ] **Implemented, pending developer review. Objective and scope:** Share scoped cosine retrieval between fixture inspection and one typed query service. Compose a LangChain Core prompt for the injected generator, validate citations against SQLite, and expose the service only through explicit FastAPI injection.
 - **Prerequisites:** 2.1. **Requirements:** FR-CHAT-001, FR-CHAT-004, FR-KB-006, FR-RAG-001, FR-RAG-002, FR-RAG-005, FR-WF-003.
 - **Acceptance:** One deterministic API smoke path ingests, queries and cites eligible evidence; missing evidence abstains, invalid citations are rejected, and failures terminate.
-- **Verification:** Run offline Pytest API-to-Qdrant smoke and provider/citation/failure contracts with captured calls.
+- **Local verification:** Python 3.12.12 and LangChain Core 1.9.4. Offline lock check, locked sync, Ruff lint and formatting passed. With Qdrant stopped, 86 focused tests and 144 deterministic tests passed (three integration cases deselected). Compose validation and all three explicit Qdrant integration tests passed. The fixture API returned HTTP 200 with the scripted answer “It opens at nine.”, a SQLite citation to `hours.txt`, and cosine similarity 0.6; the second question abstained. Captured calls: two document batches, three query embeddings (one direct paired-scope check and two API requests), and one generation. Collection inventory was unchanged afterward and Qdrant was stopped with its named volume retained.
+- **Limits and dependencies:** Scope is one to four compatible bases, with exact base/revision pairs filtered before ranking. Outputs are structurally validated, not semantically verified. The default endpoint remains unavailable without injection. Deadlines are cooperative; no live provider, retries, or future security gate is claimed. LangChain Core is the only new direct dependency; transitive LangSmith tracing is not used and its pytest plugin is disabled. No existing locked versions changed; reported application AI API expenditure is $0. Remote CI is pending.
 - **Reasoning / API expense:** High / none.
 - **Learning objective:** Validate a complete grounded RAG path. **Suggested commit:** `feat: deliver deterministic grounded query MVP`.
 

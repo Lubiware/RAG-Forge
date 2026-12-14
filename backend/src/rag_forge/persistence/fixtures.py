@@ -11,6 +11,7 @@ from rag_forge.ingestion.models import (
     FixtureRevision,
     IndexProfile,
     PointRef,
+    RevisionScope,
 )
 from rag_forge.ingestion.text import (
     CHUNKING_VERSION,
@@ -189,30 +190,52 @@ class FixtureStore:
             )
 
     def ready_revisions(self, base_id: str, profile: IndexProfile) -> tuple[str, ...]:
+        return self.ready_scope((base_id,), profile)[0].revisions
+
+    def ready_scope(
+        self, base_ids: tuple[str, ...], profile: IndexProfile
+    ) -> tuple[RevisionScope, ...]:
         with self._sqlite.connect() as connection:
-            if not self._check_scope(connection, base_id, profile):
-                return ()
-            rows = connection.execute(
-                """SELECT r.id FROM fixture_revisions r
-                   JOIN fixture_documents d ON d.id = r.document_id
-                   WHERE d.knowledge_base_id = ? AND r.state = 'ready' LIMIT ?""",
-                (base_id, MAX_READY_REVISIONS + 1),
-            ).fetchall()
-        if len(rows) > MAX_READY_REVISIONS:
-            raise FixtureError("Fixture inspection scope exceeds revision limit")
-        return tuple(row[0] for row in rows)
+            connection.execute("BEGIN")
+            scope = []
+            for base_id in base_ids:
+                rows = ()
+                if self._check_scope(connection, base_id, profile):
+                    rows = connection.execute(
+                        """SELECT r.id FROM fixture_revisions r
+                           JOIN fixture_documents d ON d.id = r.document_id
+                           WHERE d.knowledge_base_id = ? AND r.state = 'ready'
+                           ORDER BY r.id LIMIT ?""",
+                        (base_id, MAX_READY_REVISIONS + 1),
+                    ).fetchall()
+                if len(rows) > MAX_READY_REVISIONS:
+                    raise FixtureError(
+                        "Fixture inspection scope exceeds revision limit"
+                    )
+                scope.append(RevisionScope(base_id, tuple(row[0] for row in rows)))
+        return tuple(scope)
 
     def eligible_chunk(self, ref: PointRef) -> FixtureChunk | None:
+        return self.eligible_chunks((ref,))[0]
+
+    def eligible_chunks(
+        self, refs: tuple[PointRef, ...]
+    ) -> tuple[FixtureChunk | None, ...]:
         with self._sqlite.connect() as connection:
-            row = connection.execute(
-                """SELECT c.ordinal, c.start_offset, c.end_offset, c.text,
+            connection.execute("BEGIN")
+            return tuple(self._eligible_chunk(connection, ref) for ref in refs)
+
+    @staticmethod
+    def _eligible_chunk(connection: Connection, ref: PointRef) -> FixtureChunk | None:
+        row = connection.execute(
+            """SELECT c.ordinal, c.start_offset, c.end_offset, c.text,
                           d.source_id, d.display_name
                    FROM fixture_chunks c JOIN fixture_revisions r ON r.id = c.revision_id
                    JOIN fixture_documents d ON d.id = r.document_id
                    WHERE c.id = ? AND r.id = ? AND d.id = ?
                      AND d.knowledge_base_id = ? AND r.state = 'ready'""",
-                (ref.chunk_id, ref.revision_id, ref.document_id, ref.knowledge_base_id),
-            ).fetchone()
+            (ref.chunk_id, ref.revision_id, ref.document_id, ref.knowledge_base_id),
+        ).fetchone()
         if row is None:
             return None
         ordinal, start, end, text, source, display = row
