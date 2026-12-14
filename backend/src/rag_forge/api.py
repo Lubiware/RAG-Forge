@@ -7,7 +7,7 @@ from typing import Literal
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from rag_forge.config import Settings
@@ -16,6 +16,7 @@ from rag_forge.persistence.sqlite import open_sqlite
 from rag_forge.query import RAGQuery
 from rag_forge.query_models import QueryRequest, QueryResult
 from rag_forge.retrieval import QueryScopeError
+from rag_forge.structured_json import load_json
 
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 LOCAL_ORIGINS = frozenset(f"http://{host}:8000" for host in LOCAL_HOSTS)
@@ -140,8 +141,8 @@ def create_app(
             return JSONResponse({"error": "request_timeout"}, status_code=408)
 
         try:
-            submitted = QueryRequest.model_validate_json(body)
-        except ValidationError:
+            submitted = QueryRequest.model_validate(load_json(body.decode("utf-8")))
+        except (ValueError, RecursionError):
             return JSONResponse({"error": "invalid_query"}, status_code=422)
         try:
             result = await query_service.execute(submitted)

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -10,7 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
-from rag_forge import generation, query
+from rag_forge import api, generation, query
 from rag_forge.api import MAX_QUERY_BODY_BYTES, create_app
 from rag_forge.generation import InvalidGeneration, evidence_json, parse_draft
 from rag_forge.ingestion.models import PointRef, RankedPoint, RevisionScope
@@ -491,3 +492,180 @@ async def test_http_query_contract_and_rejections(scenario: SimpleNamespace) -> 
         unavailable = await client.post("/query", json=payload)
         assert unavailable.status_code == 503
         assert unavailable.json() == {"error": "query_unavailable"}
+
+
+@pytest.mark.parametrize("value", ["broken " + chr(0xD800), "broken " + chr(0xDFFF)])
+def test_generation_parser_rejects_unpaired_surrogates(value: str) -> None:
+    content = json.dumps(
+        {"outcome": "completed", "answer": value, "citations": ["chunk"]}
+    )
+    assert json.loads(content)["answer"] == value
+    with pytest.raises(InvalidGeneration):
+        parse_draft(content)
+
+
+async def test_http_generation_rejects_invalid_unicode_and_preserves_valid_unicode(
+    scenario: SimpleNamespace,
+) -> None:
+    valid = "नमस्ते — 世界 🌍"
+    generator = DeterministicGenerationProvider(
+        [
+            json.dumps(
+                {
+                    "outcome": "completed",
+                    "answer": text,
+                    "citations": [scenario.own.ref.chunk_id],
+                }
+            )
+            for text in ("rejected draft " + chr(0xD800), valid)
+        ]
+    )
+    app = create_app(query_service=RAGQuery(scenario.retrieve, generator))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        invalid = await client.post(
+            "/query", json=scenario.request.model_dump(mode="json")
+        )
+        accepted = await client.post(
+            "/query", json=scenario.request.model_dump(mode="json")
+        )
+
+    assert invalid.status_code == 502
+    assert invalid.json()["error"] == "invalid_generation"
+    assert invalid.json()["outcome"] == "failed"
+    assert invalid.json()["answer"] is None and invalid.json()["citations"] == []
+    assert "rejected draft" not in invalid.text
+    assert accepted.status_code == 200 and accepted.json()["answer"] == valid
+    parsed = parse_draft(
+        json.dumps({"outcome": "completed", "answer": valid, "citations": ["chunk"]})
+    )
+    assert isinstance(parsed, generation.CompletedDraft) and parsed.answer == valid
+
+
+async def test_http_rejects_ambiguous_or_invalid_json_without_provider_calls(
+    scenario: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    embed = AsyncMock()
+    monkeypatch.setattr(scenario.embedder, "embed_query", embed)
+    generator = DeterministicGenerationProvider([])
+    app = create_app(query_service=RAGQuery(scenario.retrieve, generator))
+    valid = scenario.request.model_dump(mode="json")
+    encoded = json.dumps(valid | {"question": "private marker"})
+    duplicates = [
+        encoded[:-1] + f", {json.dumps(key)}: {json.dumps(valid[key])}" + "}"
+        for key in (
+            "knowledge_base_ids",
+            "question",
+            "top_k",
+            "min_similarity",
+            "context_chars",
+            "strategy",
+        )
+    ]
+    bodies = [
+        *(item.encode() for item in duplicates),
+        b'{"question":"private marker\xff"}',
+        b'{"question":"private marker",}',
+        encoded.encode("utf-16"),
+        json.dumps(valid | {"question": "private marker " + chr(0xD800)}).encode(),
+    ]
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        for body in bodies:
+            rejected = await client.post("/query", content=body)
+            assert rejected.status_code == 422
+            assert rejected.json() == {"error": "invalid_query"}
+    embed.assert_not_called()
+    scenario.index.rank.assert_not_called()
+    assert generator.requests == ()
+
+
+async def test_http_body_deadline_cleans_up_without_dispatch(
+    scenario: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(api, "QUERY_BODY_TIMEOUT_SECONDS", 0)
+    embed = AsyncMock()
+    monkeypatch.setattr(scenario.embedder, "embed_query", embed)
+    generator = DeterministicGenerationProvider([])
+    service = RAGQuery(scenario.retrieve, generator)
+    execute = AsyncMock()
+    monkeypatch.setattr(service, "execute", execute)
+
+    async def body() -> AsyncIterator[bytes]:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+            yield b'{"question":'
+        finally:
+            cleaned.set()
+
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app(query_service=service)),
+        base_url="http://127.0.0.1:8000",
+    ) as client:
+        result = await asyncio.wait_for(client.post("/query", content=body()), 3)
+
+    assert result.status_code == 408 and result.json() == {"error": "request_timeout"}
+    assert entered.is_set() and cleaned.is_set()
+    execute.assert_not_called()
+    embed.assert_not_called()
+    scenario.index.rank.assert_not_called()
+    assert generator.requests == ()
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ("stale_evidence", 409),
+        ("execution_failed", 503),
+        ("deadline_exceeded", 504),
+    ],
+)
+async def test_http_terminal_failures_are_sanitized(
+    scenario: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+    status: int,
+) -> None:
+    generator = DeterministicGenerationProvider([])
+
+    async def generate(_request: GenerationRequest) -> GenerationResponse:
+        with scenario.sqlite.connect() as connection:
+            connection.execute(
+                "UPDATE fixture_revisions SET state = 'failed' WHERE id = ?",
+                (scenario.own.ref.revision_id,),
+            )
+        return GenerationResponse(answer(scenario.own.ref.chunk_id))
+
+    if error == "stale_evidence":
+        monkeypatch.setattr(generator, "generate", generate)
+    else:
+        exception = TimeoutError if error == "deadline_exceeded" else RuntimeError
+        scenario.index.rank.side_effect = exception("internal private marker")
+    async with AsyncClient(
+        transport=ASGITransport(
+            app=create_app(query_service=RAGQuery(scenario.retrieve, generator))
+        ),
+        base_url="http://127.0.0.1:8000",
+    ) as client:
+        response = await client.post(
+            "/query", json=scenario.request.model_dump(mode="json")
+        )
+
+    assert response.status_code == status
+    result = response.json()
+    assert result["outcome"] == "failed" and result["error"] == error
+    assert (
+        result["answer"] is None
+        and result["citations"] == []
+        and result["evidence"] == []
+    )
+    assert (
+        "internal private marker" not in response.text
+        and "Fixture answer." not in response.text
+    )

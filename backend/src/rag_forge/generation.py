@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from rag_forge.providers.contracts import GenerationProvider, GenerationRequest, Message
 from rag_forge.query_models import MAX_EVIDENCE
 from rag_forge.retrieval import RankedPassage
+from rag_forge.structured_json import load_json
 
 GENERATION_TIMEOUT_SECONDS = 2.0
 MAX_RESPONSE_CHARS = 8192
@@ -57,20 +58,15 @@ _DRAFT_SCHEMA = TypeAdapter(
 )
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise InvalidGeneration("Duplicate JSON fields")
-    return fields
-
-
 def parse_draft(content: str) -> CompletedDraft | AbstainedDraft:
     if not isinstance(content, str) or len(content) > MAX_RESPONSE_CHARS:
         raise InvalidGeneration("Invalid generation response size or type")
     try:
-        draft = _DRAFT_SCHEMA.validate_python(
-            json.loads(content, object_pairs_hook=_unique_fields)
-        )
+        parsed = load_json(content)
+        if isinstance(parsed, dict) and isinstance(text := parsed.get("answer"), str):
+            # Escaped lone surrogates can survive JSON decoding but not UTF-8 output.
+            text.encode("utf-8")
+        draft = _DRAFT_SCHEMA.validate_python(parsed)
     except (ValueError, RecursionError):
         raise InvalidGeneration("Invalid generation response") from None
     if isinstance(draft, CompletedDraft) and (

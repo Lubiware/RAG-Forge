@@ -97,7 +97,10 @@ uv --offline run --locked pytest -m qdrant_integration
 `POST /query` accepts a JSON question, one to four distinct `knowledge_base_ids`,
 and optional `top_k` (1–20, default 5), `min_similarity` (−1 to 1, default 0.5),
 and `context_chars` (1–8,000, default 6,000). The only strategy is `semantic`.
-Questions are limited to 1,024 characters and request bodies to 16 KiB.
+Questions are limited to 1,024 characters. Request bodies must be valid UTF-8
+JSON with no duplicate object keys. They are limited to 16 KiB and have a
+two-second body-read deadline; invalid input is rejected before retrieval or
+generation without echoing the submitted data.
 The default app returns HTTP 503 with `{"error":"query_unavailable"}`; it does not
 load credentials or instantiate a generator. Local fixture composition injects a
 [shared query service](backend/src/rag_forge/query.py) into the app factory.
@@ -128,7 +131,7 @@ LangChain Core formats fixed system and user message roles; the question and
 selected evidence are JSON data inside the user message. The formatted messages
 go directly to the injected generator once, without traced runnable execution or
 external callbacks. LangSmith is a transitive dependency only; its pytest plugin
-is disabled. Output must be a bounded JSON answer with unique supplied
+is disabled. Output must be a bounded JSON answer with valid Unicode and unique supplied
 chunk IDs, or an explicit abstention. SQLite visibility is checked again before
 returning; citation text, names and half-open offsets come from SQLite. A citation
 is structurally validated, not semantically verified (`grounding_status: "not_performed"`).

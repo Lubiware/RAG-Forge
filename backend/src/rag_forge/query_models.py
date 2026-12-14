@@ -43,6 +43,7 @@ class QueryRequest(QuerySettings):
     def nonblank_question(cls, question: str) -> str:
         if not question.strip():
             raise ValueError("A question is required")
+        question.encode("utf-8")
         return question
 
 
