@@ -5,6 +5,7 @@ description = "Backend package for the RAG Forge platform."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",
+    "langchain-core>=1.9.4,<1.10",
     "pydantic",
     "pydantic-settings",
     "qdrant-client>=1.20.1,<1.21",
@@ -32,7 +33,8 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--import-mode=importlib -m 'not qdrant_integration'"
+# LangChain Core depends on LangSmith, but the suite uses no tracing plugin.
+addopts = "-p no:langsmith_plugin --import-mode=importlib -m 'not qdrant_integration'"
 markers = [
     "qdrant_integration: requires the explicitly started local Qdrant container",
 ]

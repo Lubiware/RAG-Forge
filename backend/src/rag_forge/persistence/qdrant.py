@@ -10,7 +10,12 @@ from re import fullmatch
 from qdrant_client import AsyncQdrantClient, models
 
 from rag_forge.config import validate_qdrant_url
-from rag_forge.ingestion.models import IndexProfile, PointRef
+from rag_forge.ingestion.models import (
+    IndexProfile,
+    PointRef,
+    RankedPoint,
+    RevisionScope,
+)
 from rag_forge.providers.contracts import Vector
 
 REQUEST_TIMEOUT_SECONDS = 1
@@ -154,12 +159,15 @@ class _QdrantFixtureIndex:
     async def rank(
         self,
         profile: IndexProfile,
-        base_id: str,
-        revisions: tuple[str, ...],
+        scopes: tuple[RevisionScope, ...],
         query: Vector,
         limit: int,
-    ) -> tuple[PointRef, ...]:
-        scope = _scope(base_id, revisions)
+    ) -> tuple[RankedPoint, ...]:
+        if not scopes:
+            raise ValueError("Qdrant ranking requires an eligible scope")
+        scope = models.Filter(
+            should=[_scope(item.base_id, item.revisions) for item in scopes]
+        )
         async with asyncio.timeout(5):
             await self._require_collection(profile, create=False)
             result = await self._client.query_points(
@@ -171,16 +179,22 @@ class _QdrantFixtureIndex:
                 with_payload=True,
                 with_vectors=False,
             )
+        allowed = {item.base_id: frozenset(item.revisions) for item in scopes}
         refs = []
         for point in result.points:
             payload = point.payload or {}
+            base = payload.get("knowledge_base_id")
             revision, document = payload.get("revision_id"), payload.get("document_id")
             if (
-                payload.get("knowledge_base_id") == base_id
+                isinstance(base, str)
                 and isinstance(revision, str)
-                and revision in revisions
+                and revision in allowed.get(base, ())
                 and isinstance(document, str)
                 and payload.get("chunk_id") == str(point.id)
             ):
-                refs.append(PointRef(str(point.id), base_id, document, revision))
+                refs.append(
+                    RankedPoint(
+                        PointRef(str(point.id), base, document, revision), point.score
+                    )
+                )
         return tuple(refs)

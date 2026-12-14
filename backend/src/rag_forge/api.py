@@ -13,9 +13,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from rag_forge.config import Settings
 from rag_forge.persistence.qdrant import open_qdrant
 from rag_forge.persistence.sqlite import open_sqlite
+from rag_forge.query import RAGQuery
+from rag_forge.query_models import QueryRequest, QueryResult
+from rag_forge.retrieval import QueryScopeError
+from rag_forge.structured_json import load_json
 
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 LOCAL_ORIGINS = frozenset(f"http://{host}:8000" for host in LOCAL_HOSTS)
+MAX_QUERY_BODY_BYTES = 16_384
+QUERY_BODY_TIMEOUT_SECONDS = 2.0
 
 # Checks must be asynchronous, non-blocking, local, and cancellation-cooperative.
 ReadinessCheck = Callable[[], Awaitable[bool]]
@@ -35,6 +41,7 @@ def create_app(
     *,
     readiness_checks: tuple[ReadinessCheck, ...] = (),
     qdrant_factory: QdrantFactory = open_qdrant,
+    query_service: RAGQuery | None = None,
 ) -> FastAPI:
     """Create an isolated API instance with optional local readiness checks."""
     config = settings if settings is not None else Settings()
@@ -92,5 +99,62 @@ def create_app(
 
         response.status_code = 503
         return ReadinessResponse(status="not_ready")
+
+    @app.post(
+        "/query",
+        response_model=QueryResult,
+        responses={
+            408: {"description": "Request body timed out"},
+            409: {
+                "model": QueryResult,
+                "description": "Evidence is no longer eligible",
+            },
+            413: {"description": "Request body too large"},
+            422: {"description": "Invalid request or knowledge-base scope"},
+            502: {"model": QueryResult, "description": "Invalid generation"},
+            503: {"description": "Query unavailable or execution failed"},
+            504: {"model": QueryResult, "description": "Execution deadline exceeded"},
+        },
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {"schema": QueryRequest.model_json_schema()}
+                },
+            }
+        },
+    )
+    async def query(request: Request, response: Response) -> QueryResult | JSONResponse:
+        if query_service is None:
+            return JSONResponse({"error": "query_unavailable"}, status_code=503)
+
+        body = bytearray()
+        try:
+            async with asyncio.timeout(QUERY_BODY_TIMEOUT_SECONDS):
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > MAX_QUERY_BODY_BYTES:
+                        return JSONResponse(
+                            {"error": "body_too_large"}, status_code=413
+                        )
+                    body.extend(chunk)
+        except TimeoutError:
+            return JSONResponse({"error": "request_timeout"}, status_code=408)
+
+        try:
+            submitted = QueryRequest.model_validate(load_json(body.decode("utf-8")))
+        except (ValueError, RecursionError):
+            return JSONResponse({"error": "invalid_query"}, status_code=422)
+        try:
+            result = await query_service.execute(submitted)
+        except QueryScopeError:
+            return JSONResponse({"error": "invalid_scope"}, status_code=422)
+
+        if result.outcome == "failed":
+            response.status_code = {
+                "deadline_exceeded": 504,
+                "invalid_generation": 502,
+                "stale_evidence": 409,
+            }.get(result.error, 503)
+        return result
 
     return app

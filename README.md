@@ -4,7 +4,7 @@
 
 RAG Forge is an open-source, domain-agnostic platform for engineering, evaluating, observing, and optimizing retrieval-augmented generation (RAG) systems.
 
-**Status: Active development.** A minimal local API is available; the RAG capabilities below are planned.
+**Status: Active development.** The local API supports a deterministic fixture query when explicitly configured. The broader RAG capabilities below are planned.
 
 ## Objectives
 
@@ -91,6 +91,66 @@ uv --offline run --locked pytest -m qdrant_integration
 - **Text and locators:** Input is limited to 64 KiB and 32,768 normalized Unicode code points. Decode UTF-8 strictly and convert CRLF and CR to LF; otherwise preserve text. `lf-codepoints-v2` uses fixed-size windows (default 512 code points, overlap 64; maximum size 4,096) and examines at most 128 windows, including discarded whitespace-only windows. Retained passages are not trimmed. Chunk locators remain half-open offsets into normalized text, not byte offsets or model tokens. Display filenames are never interpreted as paths.
 - **Identity and publication:** SQLite records the original-byte SHA-256 digest per knowledge base, source metadata, and opaque document and revision IDs. Ordinal-based UUIDv5 chunk IDs also serve as Qdrant point IDs. SQLite publishes a revision only after Qdrant acknowledges the write and the staged IDs and payloads match. Qdrant stores normalized cosine vectors and identifiers, not passage text. A bounded inspection filters by knowledge base and SQLite-ready revisions before ranking, then checks the selected references in SQLite again.
 - **Current limits:** Document and query embeddings each have a one-second cooperative asyncio timeout. Document timeouts record a failed revision without writing vectors; query timeouts skip ranking. Caller cancellation still propagates, and Python cancellation does not stop arbitrary native or remote work. A base is bound to its first collection/model/dimension profile; use a distinct model ID when fixture vectors change. A concurrent duplicate is rejected while its first revision is staged; a later identical request with the same effective configuration reuses the ready revision and original source metadata. A recorded failure allows one retry with a new revision; an interrupted staged revision fails closed. Older chunking versions, changed configuration, missing-projection repair, and production reindexing or deletion need later lifecycle work. This is not real upload support, model-quality evidence, or the complete retrieval service.
+
+## Deterministic query MVP
+
+`POST /query` accepts a JSON question, one to four distinct `knowledge_base_ids`,
+and optional `top_k` (1–20, default 5), `min_similarity` (−1 to 1, default 0.5),
+and `context_chars` (1–8,000, default 6,000). The only strategy is `semantic`.
+Questions are limited to 1,024 characters. Request bodies must be valid UTF-8
+JSON with no duplicate object keys. They are limited to 16 KiB and have a
+two-second body-read deadline; invalid input is rejected before retrieval or
+generation without echoing the submitted data.
+The default app returns HTTP 503 with `{"error":"query_unavailable"}`; it does not
+load credentials or instantiate a generator. Local fixture composition injects a
+[shared query service](backend/src/rag_forge/query.py) into the app factory.
+
+| HTTP status | Meaning |
+| --- | --- |
+| 200 | `completed` with citations, or `insufficient_evidence` without an answer |
+| 400 / 403 | Rejected Host / Origin |
+| 408 / 413 | Request body timeout / size limit |
+| 422 | Invalid request or unknown/incompatible knowledge-base scope |
+| 409 / 502 | Evidence changed during execution / invalid generation output |
+| 503 / 504 | Unconfigured or failed execution / cooperative execution deadline exceeded |
+
+The query snapshots the selected bases and ready revisions in SQLite. Qdrant
+filters the exact base/revision pairs **before** cosine top-K ranking; SQLite
+then resolves eligible passages. Scores are dense cosine similarities, not
+probabilities. Ties within returned candidates use chunk IDs; tied points outside
+Qdrant's top-K cutoff are not guaranteed to be selected. Bases must share the
+configured collection, model, dimensions and cosine normalization.
+
+Evidence selection uses an inclusive threshold and takes at most five whole
+passages in ranked order, skipping passages that do not fit. The context budget
+counts the escaped JSON evidence array, including IDs and delimiters, not
+model tokens; the separately bounded question and fixed system text are extra.
+If nothing qualifies, no generation is attempted.
+
+LangChain Core formats fixed system and user message roles; the question and
+selected evidence are JSON data inside the user message. The formatted messages
+go directly to the injected generator once, without traced runnable execution or
+external callbacks. LangSmith is a transitive dependency only; its pytest plugin
+is disabled. Output must be a bounded JSON answer with valid Unicode and unique supplied
+chunk IDs, or an explicit abstention. SQLite visibility is checked again before
+returning; citation text, names and half-open offsets come from SQLite. A citation
+is structurally validated, not semantically verified (`grounding_status: "not_performed"`).
+Prompt formatting is not a prompt-injection security boundary.
+
+After locked sync, run the credential-free API smoke from the backend directory
+with the local Compose Qdrant service running:
+
+```sh
+uv --offline run --locked pytest -m qdrant_integration -k deterministic_query_api_end_to_end -s
+```
+
+The smoke test uses a temporary database and collection. Its scripted answer
+is “It opens at nine.”, citing `hours.txt` with a fixture cosine score of approximately
+0.6. A second question abstains without another generation call. These are
+controlled fixture results, not live model output. The MVP has cooperative
+deadlines (eight seconds total, one for query embedding and two for generation),
+no retry or fallback, and no capability to stop arbitrary native or remote
+work. No conversations, paid provider, or semantic judge are enabled.
 
 ## Backend checks
 

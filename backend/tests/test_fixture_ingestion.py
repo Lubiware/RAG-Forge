@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from rag_forge.ingestion import service as fixture_service
-from rag_forge.ingestion.models import IndexProfile, PointRef
+from rag_forge.ingestion.models import (
+    IndexProfile,
+    PointRef,
+    RankedPoint,
+    RevisionScope,
+)
 from rag_forge.ingestion.service import FixtureIndexingError, FixtureIngestion
 from rag_forge.ingestion.text import (
     Chunking,
@@ -354,7 +359,10 @@ async def test_failure_after_staging_preserves_ready_data_and_allows_one_retry(
 
     _, points = index.write_and_verify.call_args.args
     failed = points[0][0]
-    index.rank.return_value = (failed, original.chunks[0].ref)
+    index.rank.return_value = (
+        RankedPoint(failed, 1),
+        RankedPoint(original.chunks[0].ref, 0.5),
+    )
     assert await service.inspect(base, "query") == original.chunks
     index.write_and_verify.side_effect = None
     retry = await service.ingest(base, extra)
@@ -407,8 +415,9 @@ async def test_inspection_rechecks_exact_sqlite_references(
     second = await service.ingest(other, EXAMPLE)
     point = first.chunks[0].ref
     forged = PointRef(point.chunk_id, base, second.document_id, point.revision_id)
-    index.rank.return_value = (second.chunks[0].ref, forged, point)
+    index.rank.return_value = tuple(
+        RankedPoint(ref, 1) for ref in (second.chunks[0].ref, forged, point)
+    )
     assert await service.inspect(base, "query") == first.chunks
-    _, observed_base, revisions, _, _ = index.rank.call_args.args
-    assert observed_base == base
-    assert revisions == (first.revision_id,)
+    _, scopes, _, _ = index.rank.call_args.args
+    assert scopes == (RevisionScope(base, (first.revision_id,)),)

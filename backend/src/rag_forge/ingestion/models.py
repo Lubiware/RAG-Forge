@@ -29,6 +29,18 @@ class PointRef:
 
 
 @dataclass(frozen=True, slots=True)
+class RankedPoint:
+    ref: PointRef
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionScope:
+    base_id: str
+    revisions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class FixtureChunk:
     ref: PointRef
     ordinal: int

@@ -108,7 +108,7 @@ async def test_openapi_available_with_probe_contracts(settings: Settings) -> Non
         "title": settings.app_name,
         "version": settings.app_version,
     }
-    assert set(schema["paths"]) == {"/health", "/ready"}
+    assert set(schema["paths"]) == {"/health", "/ready", "/query"}
     assert "503" in schema["paths"]["/ready"]["get"]["responses"]
 
 
