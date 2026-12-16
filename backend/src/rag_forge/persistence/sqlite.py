@@ -6,6 +6,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 
+from rag_forge.persistence.spending_schema import SPENDING_MIGRATION
+
 LOCK_TIMEOUT_SECONDS = 0.1
 MIGRATIONS = (
     ("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)",),
@@ -51,6 +53,7 @@ MIGRATIONS = (
             UNIQUE (revision_id, ordinal)
         )""",
     ),
+    SPENDING_MIGRATION,
 )
 
 

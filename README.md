@@ -152,6 +152,61 @@ deadlines (eight seconds total, one for query embedding and two for generation),
 no retry or fallback, and no capability to stop arbitrary native or remote
 work. No conversations, paid provider, or semantic judge are enabled.
 
+## Paid-operation safeguards (fake transport only)
+
+Paid mode is disabled by default and the application budget defaults to zero.
+The backend-only loader accepts `RAG_FORGE_PAID_MODE=true` and
+`RAG_FORGE_PAID_CREDENTIAL` as an explicit pair when a paid executor is
+composed. It validates the key's shape locally, has no fallback or validation
+probe, and excludes the secret from configuration dumps. The normal API does
+not load this configuration or compose a paid executor. Do not set real keys
+to run these checks.
+
+- **Browser boundary:** `POST /local/request-binding` requires the exact matching
+  loopback Host and Origin on port 8000, and `X-RAG-Forge-Local: 1`. It returns an
+  in-memory random token with `Cache-Control: no-store`. The guard for sensitive
+  routes also requires that token in `X-RAG-Forge-Request-Token`, never the URL.
+  It changes when the app instance restarts. There are no HTTP approval,
+  execution, or reconciliation routes. `POST /query` is still fixture-only and
+  must use the guard before any paid-capable service is wired to it. This is
+  browser request binding, not authentication against same-user processes.
+- **Disclosure and approval:** The backend derives a preview for document
+  embedding, query embedding, or generation from the effective workload and
+  trusted price schedule. It discloses data categories, provider/model, bounds,
+  deadline and the upper estimate. An explicit acknowledgment of the canonical
+  preview binds the request, scoped revisions, payload fingerprints, limits and
+  price terms. Local storage does not imply local AI processing. No uploaded
+  data or raw prompts are stored in the financial ledger; fingerprints are not
+  encryption and local database access still matters.
+- **Admission and settlement:** SQLite v3 pins the price of each attempt and
+  serializes admission with `BEGIN IMMEDIATE`. The first grant pins the local
+  budget policy to the database; restarting does not reset spent or held amounts.
+  One unique attempt ID and committed hold are required before submission.
+  Known usage releases unused headroom or records an overrun; trusted zero-charge
+  evidence releases the hold; unknown usage retains it. A reliable late report
+  can settle a hold without reopening eligibility. Unknown attempts are not
+  retried automatically. Summaries distinguish known use, held and settled
+  estimates, and unknown usage. No raw provider errors or credentials are stored.
+- **Fictional example:** At 1.5 USD nanodollars per input token, four bounded
+  fixture tokens reserve 6 nanodollars. A reliable two-token report settles 3
+  and releases 3; a missing report keeps the 6-unit hold. The fixture counts
+  UTF-8 bytes as simulated input tokens, not real model tokens. Estimates use
+  integer USD nanodollars and round fractional token charges up. They are not
+  provider invoices or guaranteed billing caps.
+
+Cancellation and deadlines are cooperative. A cancelled SQLite await can still
+commit in its worker; orphaned reservations are retained, not blindly sent or
+released on restart. There is no transaction spanning SQLite and the external
+transport. Task 2.4 must verify real payload/token bounds, output caps, usage
+classification and no hidden retries before adding an adapter. The first-call
+gate remains open and Task 2.5 requires separate explicit authorization.
+
+From the backend directory, run the safeguards tests with Qdrant stopped:
+
+```sh
+uv --offline run --locked pytest tests/test_spending.py tests/test_request_binding.py tests/test_sqlite.py
+```
+
 ## Backend checks
 
 The [provider interfaces](backend/src/rag_forge/providers/contracts.py) define async document/query embeddings and typed message-based generation. For tests and controlled development, explicitly inject the [deterministic substitutes](backend/src/rag_forge/providers/deterministic.py): embeddings look up known vectors, and generation consumes scripted responses and captures requests. These fixtures use no credentials, are not a live-provider fallback, and do not measure model quality or usage.
@@ -169,7 +224,7 @@ CI runs on relevant pushes to main and pull requests, without Docker or AI crede
 
 This is not an OS sandbox. It does not cover pytest and plugin startup before the collection hook, including initial conftest imports, or native code and subprocesses that bypass the Python hook. Dependency installation occurs separately from the offline checks.
 
-Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose write endpoints. Request binding for sensitive mutations is deferred until such routes exist; this does not satisfy the first-call, upload, or public-release security gates.
+Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose financial mutations. The request-binding tests use a controlled in-process mutation; they do not satisfy the first-call, upload, or public-release security gates.
 
 ## License
 
