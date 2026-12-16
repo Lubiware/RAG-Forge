@@ -1,0 +1,295 @@
+"""Single fake-only execution boundary for a reserved provider attempt."""
+
+import asyncio
+import hashlib
+import json
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from typing import Protocol
+from uuid import UUID
+
+from pydantic import SecretStr
+
+from rag_forge.spending.credentials import PaidConfiguration
+from rag_forge.spending.ledger import Ledger
+from rag_forge.spending.models import (
+    ApprovalDisclosure,
+    ApprovalTerms,
+    AttemptState,
+    Code,
+    Denied,
+    Disclosure,
+    Operation,
+    Outcome,
+    Price,
+    Report,
+    ReportKind,
+    Usage,
+    Workload,
+    fingerprint,
+)
+
+_DATA = {
+    Operation.DOCUMENT_EMBEDDING: ("selected_document_text",),
+    Operation.QUERY_EMBEDDING: ("query_text",),
+    Operation.GENERATION: ("question", "selected_evidence", "effective_instructions"),
+}
+
+
+class SyntheticTransport(Protocol):
+    """Trusted in-process fixture, not a real network adapter."""
+
+    async def __call__(
+        self, workload: Workload, disclosure: Disclosure, credential: SecretStr
+    ) -> Report: ...
+
+
+class PaidExecutor:
+    def __init__(
+        self,
+        config: PaidConfiguration,
+        ledger: Ledger,
+        prices: Sequence[Price],
+        transport: SyntheticTransport,
+    ) -> None:
+        self._config = config
+        self._ledger = ledger
+        self._prices: dict[tuple[str, str, Operation], Price] = {}
+        for price in prices:
+            price = Price.model_validate(price)
+            key = (price.provider, price.model, price.operation)
+            if key in self._prices:
+                raise Denied(Code.PRICING)
+            self._prices[key] = price
+        self._transport = transport
+
+    def _prepare(self, workload: Workload) -> tuple[Disclosure, Price]:
+        policy = self._ledger.policy
+        try:
+            workload = Workload.model_validate(workload)
+            batch_size = len(workload.inputs)
+            if batch_size > policy.max_batch_size:
+                raise Denied(Code.LIMIT)
+            # A byte of validated UTF-8 is one synthetic input token. A real adapter
+            # must replace this fixture contract with effective encoded payload accounting.
+            input_tokens = 0
+            for content in workload.inputs:
+                if not content or len(content) > policy.max_input_tokens - input_tokens:
+                    raise Denied(Code.LIMIT)
+                input_tokens += len(content.encode("utf-8"))
+                if input_tokens > policy.max_input_tokens:
+                    raise Denied(Code.LIMIT)
+            if workload.output_limit > policy.max_output_tokens:
+                raise Denied(Code.LIMIT)
+            usage = Usage(
+                input_tokens=input_tokens, output_tokens=workload.output_limit
+            )
+        except ValueError:
+            raise Denied(Code.LIMIT) from None
+
+        price = self._prices.get(
+            (workload.provider, workload.model, workload.operation)
+        )
+        today = datetime.fromtimestamp(self._ledger.clock_ms() // 1_000, UTC).date()
+        if price is None or price.effective_on > today:
+            raise Denied(Code.PRICING)
+        try:
+            estimate = price.estimate(usage, batch_size)
+        except ValueError:
+            raise Denied(Code.PRICING) from None
+        if estimate <= 0:
+            raise Denied(Code.PRICING)
+
+        payload = json.dumps(workload.inputs, separators=(",", ":"), ensure_ascii=False)
+        scope = json.dumps(
+            [item.model_dump(mode="json") for item in workload.scope],
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return Disclosure(
+            provider=price.provider,
+            model=price.model,
+            operation=price.operation,
+            data_categories=_DATA[price.operation],
+            payload_fingerprint=hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+            scope_fingerprint=hashlib.sha256(scope.encode("ascii")).hexdigest(),
+            scope_count=len(workload.scope),
+            max_usage=usage,
+            batch_size=batch_size,
+            price_version=price.version,
+            price_fingerprint=fingerprint(price),
+            maximum_estimate=estimate,
+        ), price
+
+    def preview(
+        self, terms: ApprovalTerms, workloads: Sequence[Workload]
+    ) -> ApprovalDisclosure:
+        """Describe effective operations and bounds without granting or sending anything."""
+        if not 1 <= len(workloads) <= self._ledger.policy.max_attempts:
+            raise Denied(Code.LIMIT)
+        operations = tuple(
+            sorted((self._prepare(work)[0] for work in workloads), key=fingerprint)
+        )
+        if (
+            len(set(operations)) != len(operations)
+            or len({op.provider for op in operations}) != 1
+        ):
+            raise Denied(Code.SCOPE)
+        if any(
+            op.max_usage.input_tokens > terms.max_usage.input_tokens
+            or op.max_usage.output_tokens > terms.max_usage.output_tokens
+            or op.maximum_estimate > terms.maximum_estimate
+            for op in operations
+        ):
+            raise Denied(Code.LIMIT)
+        return ApprovalDisclosure(
+            credential_configuration_id=self._config.identity,
+            terms=terms,
+            operations=operations,
+        )
+
+    def approve(
+        self, terms: ApprovalTerms, workloads: Sequence[Workload], *, acknowledged: str
+    ) -> UUID:
+        """Explicit trusted operator action; compare against a freshly computed disclosure."""
+        self._config.for_transport()
+        return self._ledger.grant(self.preview(terms, workloads), acknowledged)
+
+    async def execute(
+        self,
+        *,
+        attempt_id: UUID,
+        approval_id: UUID,
+        request_id: UUID,
+        workload: Workload,
+    ) -> Outcome:
+        """Call transport once at most, after both durable admission decisions."""
+        loop = asyncio.get_running_loop()
+        caller = asyncio.current_task()
+        assert caller is not None
+        entry_cancellation_requests = caller.cancelling()
+        started = loop.time()
+        started_ms = self._ledger.clock_ms()
+        reserved = began = sent = False
+        phase = asyncio.timeout_at(
+            started + self._ledger.policy.max_duration_ms / 1_000
+        )
+        try:
+            credential = self._config.for_transport()
+            disclosure, price = self._prepare(workload)
+            async with phase:
+                deadline_ms = await asyncio.to_thread(
+                    self._ledger.deadline, approval_id, request_id
+                )
+                deadline = min(
+                    started + (deadline_ms - started_ms) / 1_000,
+                    loop.time() + (deadline_ms - self._ledger.clock_ms()) / 1_000,
+                    started + self._ledger.policy.max_duration_ms / 1_000,
+                )
+                phase.reschedule(deadline)
+                if loop.time() >= deadline:
+                    raise TimeoutError
+
+                await asyncio.to_thread(
+                    self._ledger.reserve,
+                    attempt_id,
+                    approval_id,
+                    request_id,
+                    self._config.identity,
+                    disclosure,
+                    price,
+                )
+                reserved = True
+                await asyncio.to_thread(self._ledger.begin_submission, attempt_id)
+                began = True
+                if loop.time() >= deadline or self._ledger.clock_ms() >= deadline_ms:
+                    raise TimeoutError
+                if caller.cancelling() > entry_cancellation_requests:
+                    raise asyncio.CancelledError
+
+                sent = True
+                report = Report.model_validate(
+                    await self._transport(workload, disclosure, credential)
+                )
+        except asyncio.CancelledError:
+            if sent:
+                await self._settle(
+                    attempt_id, Report(kind=ReportKind.UNKNOWN), Code.CANCELLED
+                )
+            elif reserved and began:
+                await self._abandon(attempt_id, Code.CANCELLED)
+            # A cancelled to_thread await does not stop the worker. If admission
+            # or eligibility might still commit, leave any resulting hold intact.
+            raise
+        except (Denied, TimeoutError) as error:
+            code = error.code if isinstance(error, Denied) else Code.DEADLINE
+            if sent:
+                return await self._settle(
+                    attempt_id, Report(kind=ReportKind.UNKNOWN), code
+                )
+            if reserved and (
+                began or isinstance(error, Denied) and code != Code.DUPLICATE
+            ):
+                return await self._abandon(attempt_id, code)
+            return Outcome(attempt_id=attempt_id, code=code)
+        except Exception:
+            # Transport exceptions do not attest that the request was unsent.
+            if sent:
+                return await self._settle(
+                    attempt_id, Report(kind=ReportKind.UNKNOWN), Code.TRANSPORT
+                )
+            return Outcome(attempt_id=attempt_id, code=Code.STORAGE)
+
+        outcome = await self._settle(attempt_id, report)
+        if caller.cancelling() > entry_cancellation_requests:
+            # Preserve caller cancellation even if a transport suppressed it.
+            raise asyncio.CancelledError
+        if phase.expired() or loop.time() >= deadline:
+            return Outcome(
+                attempt_id=attempt_id, code=Code.DEADLINE, state=outcome.state
+            )
+        return outcome
+
+    async def _abandon(self, attempt_id: UUID, reason: Code) -> Outcome:
+        return await self._write_outcome(
+            attempt_id,
+            reason,
+            lambda: self._ledger.abandon_before_send(attempt_id, reason),
+        )
+
+    async def _settle(
+        self, attempt_id: UUID, report: Report, unknown_code: Code = Code.UNKNOWN
+    ) -> Outcome:
+        code = (
+            unknown_code
+            if report.kind == ReportKind.UNKNOWN
+            else Code(report.kind.value)
+        )
+        return await self._write_outcome(
+            attempt_id,
+            code,
+            lambda: self._ledger.settle(attempt_id, report, unknown_code=unknown_code),
+        )
+
+    @staticmethod
+    async def _write_outcome(
+        attempt_id: UUID, code: Code, write: Callable[[], AttemptState]
+    ) -> Outcome:
+        async def persist() -> Outcome:
+            try:
+                return Outcome(
+                    attempt_id=attempt_id,
+                    state=await asyncio.to_thread(write),
+                    code=code,
+                )
+            except Denied as failure:
+                return Outcome(attempt_id=attempt_id, code=failure.code)
+
+        # Schedule the accounting write before yielding. Caller cancellation
+        # cannot cancel the worker; an uncommitted settlement still leaves the hold.
+        write_task = asyncio.create_task(persist())
+        try:
+            return await asyncio.shield(write_task)
+        except asyncio.CancelledError:
+            await asyncio.shield(write_task)
+            raise

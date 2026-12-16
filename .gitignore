@@ -19,10 +19,10 @@ node_modules/
 dist/
 .vite/
 .next/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
+npm-debug.log?*
+yarn-debug.log?*
+yarn-error.log?*
+pnpm-debug.log?*
 
 # Test output, coverage, and tool caches
 .cache/
@@ -45,13 +45,13 @@ playwright/.cache/
 /data/uploads/
 /uploads/
 /logs/
-/*.log
-/*.db
-/*.db-*
-/*.sqlite
-/*.sqlite-*
-/*.sqlite3
-/*.sqlite3-*
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 
 # Local credentials and environment overrides
 .env
@@ -66,8 +66,25 @@ secrets.json
 id_rsa
 id_ed25519
 *.key
+*.pem
 *.p12
 *.pfx
+
+# Private AI tool state; allow reviewed shared instructions only
+.codex/
+!/.codex/
+/.codex/*
+!/.codex/AGENTS.md
+.claude/
+!/.claude/
+/.claude/*
+!/.claude/CLAUDE.md
+.cursor/
+!/.cursor/
+/.cursor/*
+!/.cursor/rules/
+/.cursor/rules/*
+!/.cursor/rules/*.mdc
 
 # Editor and OS files
 .idea/

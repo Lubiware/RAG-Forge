@@ -20,7 +20,7 @@ def test_initialize_is_persistent_and_idempotent(tmp_path: Path) -> None:
     with reopened.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,)]
         assert connection.execute("PRAGMA busy_timeout").fetchone() == (100,)
         assert connection.execute(
             "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
@@ -29,7 +29,10 @@ def test_initialize_is_persistent_and_idempotent(tmp_path: Path) -> None:
             ("fixture_documents",),
             ("fixture_revisions",),
             ("knowledge_bases",),
+            ("paid_approvals",),
+            ("paid_attempts",),
             ("schema_migrations",),
+            ("spending_policy",),
         ]
 
 
@@ -50,7 +53,7 @@ def test_migration_order_and_atomic_rollback(
     with store.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,)]
         assert (
             connection.execute(
                 "SELECT name FROM sqlite_schema WHERE name = ?", ("marker",)
@@ -66,7 +69,7 @@ def test_migration_order_and_atomic_rollback(
     with store.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,), (3,), (4,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,)]
         assert connection.execute("SELECT value FROM marker").fetchall() == [
             ("migrated",)
         ]
@@ -76,7 +79,7 @@ def test_rejects_newer_schema(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "test.sqlite3")
     store.initialize()
     with store.connect() as connection:
-        connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (3,))
+        connection.execute("INSERT INTO schema_migrations (version) VALUES (?)", (4,))
 
     assert not store.ready()
     with pytest.raises(RuntimeError, match="Unsupported newer SQLite schema"):
@@ -99,7 +102,7 @@ def test_upgrade_v1_preserves_history_and_existing_data(
     with store.connect() as connection:
         assert connection.execute(
             "SELECT version FROM schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,)]
         assert connection.execute("SELECT value FROM prior_data").fetchone() == (
             "preserve me",
         )
@@ -173,3 +176,46 @@ def test_timed_out_sqlite_await_does_not_abandon_or_duplicate_worker(
         assert len(calls) == 1
 
     asyncio.run(verify())
+
+
+def test_upgrade_v2_preserves_ready_fixture_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "v2.sqlite3")
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite, "MIGRATIONS", sqlite.MIGRATIONS[:2])
+        store.initialize()
+        with store.connect() as db:
+            db.execute(
+                "INSERT INTO knowledge_bases VALUES ('base', 'collection', 'model', 3)"
+            )
+            db.execute(
+                """INSERT INTO fixture_documents VALUES
+                   ('document', 'base', ?, 'source', 'fixture.txt', 'text/plain', 'extracted')""",
+                ("a" * 64,),
+            )
+            db.execute(
+                "INSERT INTO fixture_revisions VALUES ('revision', 'document', 1, 'ready', 'v2', 8, 0)"
+            )
+            db.execute(
+                "INSERT INTO fixture_chunks VALUES ('chunk', 'revision', 0, 0, 7, 'fixture')"
+            )
+
+    store.initialize()
+    store.initialize()
+
+    with store.connect() as db:
+        assert db.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [
+            (1,),
+            (2,),
+            (3,),
+        ]
+        assert db.execute(
+            """SELECT c.text, r.state, b.model_id FROM fixture_chunks c
+               JOIN fixture_revisions r ON c.revision_id = r.id
+               JOIN fixture_documents d ON r.document_id = d.id
+               JOIN knowledge_bases b ON d.knowledge_base_id = b.id"""
+        ).fetchall() == [("fixture", "ready", "model")]
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (0,)

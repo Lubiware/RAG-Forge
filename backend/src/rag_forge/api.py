@@ -15,11 +15,10 @@ from rag_forge.persistence.qdrant import open_qdrant
 from rag_forge.persistence.sqlite import open_sqlite
 from rag_forge.query import RAGQuery
 from rag_forge.query_models import QueryRequest, QueryResult
+from rag_forge.request_binding import LOCAL_HOSTS, LOCAL_ORIGINS, RequestBinding
 from rag_forge.retrieval import QueryScopeError
 from rag_forge.structured_json import load_json
 
-LOCAL_HOSTS = ("127.0.0.1", "localhost")
-LOCAL_ORIGINS = frozenset(f"http://{host}:8000" for host in LOCAL_HOSTS)
 MAX_QUERY_BODY_BYTES = 16_384
 QUERY_BODY_TIMEOUT_SECONDS = 2.0
 
@@ -77,6 +76,15 @@ def create_app(
         return await call_next(request)
 
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
+    # Only bootstrap is exposed; no approval, execution, or reconciliation HTTP routes.
+    browser_binding = RequestBinding()
+    app.add_api_route(
+        "/local/request-binding",
+        browser_binding.issue,
+        methods=["POST"],
+        include_in_schema=False,
+    )
+    app.state.request_binding = browser_binding
 
     @app.get("/health")
     async def health() -> HealthResponse:
