@@ -175,13 +175,22 @@ to run these checks.
   trusted price schedule. It discloses data categories, provider/model, bounds,
   deadline and the upper estimate. An explicit acknowledgment of the canonical
   preview binds the request, scoped revisions, payload fingerprints, limits and
-  price terms. Local storage does not imply local AI processing. No uploaded
+  price terms to a random credential-configuration ID, not a hash of the key.
+  Reloading the credential configuration or restarting invalidates prior
+  send authorization, even if the key text is unchanged. SQLite permits one
+  approval per request ID, so another explicitly approved run needs a new
+  request ID. Replaying an acknowledgment cannot reset its limits. Existing
+  attempts remain inspectable and reconcilable without a credential.
+  Local storage does not imply local AI processing. No uploaded
   data or raw prompts are stored in the financial ledger; fingerprints are not
   encryption and local database access still matters.
 - **Admission and settlement:** SQLite v3 pins the price of each attempt and
   serializes admission with `BEGIN IMMEDIATE`. The first grant pins the local
   budget policy to the database; restarting does not reset spent or held amounts.
-  One unique attempt ID and committed hold are required before submission.
+  One unique attempt ID and a strictly positive committed hold are required
+  before submission. A hold may exactly consume the available headroom; no
+  new attempt can reserve against an exhausted budget. Free deterministic
+  operations bypass this boundary.
   Known usage releases unused headroom or records an overrun; trusted zero-charge
   evidence releases the hold; unknown usage retains it. A reliable late report
   can settle a hold without reopening eligibility. Unknown attempts are not
@@ -194,12 +203,20 @@ to run these checks.
   integer USD nanodollars and round fractional token charges up. They are not
   provider invoices or guaranteed billing caps.
 
-Cancellation and deadlines are cooperative. A cancelled SQLite await can still
-commit in its worker; orphaned reservations are retained, not blindly sent or
-released on restart. There is no transaction spanning SQLite and the external
-transport. Task 2.4 must verify real payload/token bounds, output caps, usage
+The commit that changes an attempt from `reserved` to `in_flight` is the local
+submission decision. Revocation committed before that decision prevents
+admission; revocation afterward cannot recall it. Observed cancellation or
+deadline expiry before invoking the transport prevents dispatch, but a cancelled
+SQLite await can still commit in its worker. Such holds are retained, not blindly
+sent or released on restart. There is no atomic transaction spanning SQLite and
+external transport, and cancellation and deadlines are cooperative. Task 2.4
+must verify real payload/token bounds, output caps, usage
 classification and no hidden retries before adding an adapter. The first-call
 gate remains open and Task 2.5 requires separate explicit authorization.
+
+The unmerged Task 2.3 revision updates migration v3 in place. If you initialized
+a disposable database with an earlier v3 draft, use a fresh SQLite path to test
+this revision. No existing database is rewritten or reset automatically.
 
 From the backend directory, run the safeguards tests with Qdrant stopped:
 

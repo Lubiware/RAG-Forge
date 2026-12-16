@@ -109,6 +109,7 @@ class Scenario:
         self.clock = Clock()
         self.ledger = Ledger(self.store, policy or Policy(ceiling=100), self.clock)
         self.fake = Fake()
+        self.config = PaidConfiguration(enabled=True, credential=SecretStr(KEY))
         self.executor = self.with_transport(self.fake)
         self.terms = ApprovalTerms(
             request_id=uuid4(),
@@ -122,17 +123,22 @@ class Scenario:
 
     def with_transport(self, transport: SyntheticTransport) -> PaidExecutor:
         return PaidExecutor(
-            PaidConfiguration(enabled=True, credential=SecretStr(KEY)),
+            self.config,
             self.ledger,
             (PRICE, DOCUMENT_PRICE, GENERATION_PRICE),
             transport,
         )
 
-    def approve(self, *works: Workload) -> UUID:
+    def approve(self, *works: Workload, request_id: UUID | None = None) -> UUID:
         workloads = works or (WORK,)
-        preview = self.executor.preview(self.terms, workloads)
+        terms = (
+            self.terms
+            if request_id is None
+            else self.terms.model_copy(update={"request_id": request_id})
+        )
+        preview = self.executor.preview(terms, workloads)
         return self.executor.approve(
-            self.terms, workloads, acknowledged=fingerprint(preview)
+            terms, workloads, acknowledged=fingerprint(preview)
         )
 
     async def execute(
@@ -338,7 +344,9 @@ async def test_denials_happen_before_admission_and_transport(
     scenario.terms = scenario.terms.model_copy(
         update={"deadline_ms": scenario.clock.now + 100}
     )
-    approval = scenario.approve()
+    approval = (
+        scenario.approve() if kind not in ("no_approval", "usage_bounds") else uuid4()
+    )
     attempt = uuid4()
     workload = WORK
     executor = None
@@ -347,7 +355,7 @@ async def test_denials_happen_before_admission_and_transport(
         prices = (PRICE,)
         config = PaidConfiguration()
         if kind != "disabled":
-            config = PaidConfiguration(enabled=True, credential=SecretStr(KEY))
+            config = scenario.config
             change = (
                 {"version": "fiction-v2"}
                 if kind == "price"
@@ -514,8 +522,10 @@ async def test_concurrent_admission_uses_independent_connections(
     other_work = WORK.model_copy(update={"inputs": ("efgh",)})
     first_approval = s.approve(WORK, other_work)
     second_approval = first_approval
+    second_request = s.terms.request_id
     if bound == "application_budget":
-        second_approval = s.approve(other_work)
+        second_request = uuid4()
+        second_approval = s.approve(other_work, request_id=second_request)
     first_id = uuid4()
     entered, release = asyncio.Event(), asyncio.Event()
     calls: list[Disclosure] = []
@@ -535,7 +545,9 @@ async def test_concurrent_admission_uses_independent_connections(
     try:
         await asyncio.wait_for(entered.wait(), 2)
         contender = first_id if bound == "duplicate" else uuid4()
-        result = await s.execute(second_approval, contender, other_work)
+        result = await s.execute(
+            second_approval, contender, other_work, request_id=second_request
+        )
         assert result.code == code
         assert not s.fake.calls and len(calls) == 1
         assert s.ledger.summary().outstanding_holds == 6
@@ -575,7 +587,7 @@ async def test_grant_rollback_and_policy_mismatch_are_fail_closed(
     approval = s.approve()
     wrong_policy = Ledger(s.store, Policy(ceiling=200), s.clock)
     executor = PaidExecutor(
-        PaidConfiguration(enabled=True, credential=SecretStr(KEY)),
+        s.config,
         wrong_policy,
         (PRICE,),
         s.fake,
@@ -682,7 +694,7 @@ async def test_price_pin_survives_new_process_policy_catalog(
         SQLiteStore(scenario.store.path), scenario.ledger.policy, scenario.clock
     )
     executor = PaidExecutor(
-        PaidConfiguration(enabled=True, credential=SecretStr(KEY)),
+        scenario.config,
         restarted,
         (later_price,),
         scenario.fake,
@@ -696,7 +708,7 @@ async def test_price_pin_survives_new_process_policy_catalog(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("after", ["cancelled", "expired"])
+@pytest.mark.parametrize("after", ["cancelled", "revoked", "expired"])
 async def test_final_admission_rechecks_approval_before_transport(
     scenario: Scenario,
     monkeypatch: pytest.MonkeyPatch,
@@ -707,8 +719,8 @@ async def test_final_admission_rechecks_approval_before_transport(
 
     def invalidate(ident: UUID) -> None:
         assert scenario.ledger.inspect(ident).state == AttemptState.RESERVED
-        if after == "cancelled":
-            scenario.ledger.close_approval(approval, "cancelled")
+        if after in ("cancelled", "revoked"):
+            scenario.ledger.close_approval(approval, after)
         else:
             scenario.clock.now = scenario.terms.expires_ms
         original(ident)
@@ -891,7 +903,8 @@ async def test_two_workers_compete_for_same_uncommitted_budget(
 ) -> None:
     s = Scenario(tmp_path / "simultaneous.sqlite", Policy(ceiling=10))
     s.terms = s.terms.model_copy(update={"maximum_estimate": 10})
-    approvals = (s.approve(), s.approve())
+    requests = (uuid4(), uuid4())
+    approvals = tuple(s.approve(request_id=request_id) for request_id in requests)
     original = s.ledger.reserve
     barrier = Barrier(2)
 
@@ -913,8 +926,10 @@ async def test_two_workers_compete_for_same_uncommitted_budget(
 
     executor = s.with_transport(hold)
     first, second = (
-        asyncio.create_task(s.execute(approval, uuid4(), executor=executor))
-        for approval in approvals
+        asyncio.create_task(
+            s.execute(approval, uuid4(), request_id=request_id, executor=executor)
+        )
+        for approval, request_id in zip(approvals, requests, strict=True)
     )
     try:
         await asyncio.wait_for(entered.wait(), 3)
@@ -960,3 +975,278 @@ async def test_known_usage_survives_cooperative_transport_cancellation(
     record = scenario.ledger.inspect(attempt)
     assert record.state == AttemptState.SETTLED
     assert record.code == Code.BILLED_FAILURE and record.settled_estimate == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("replacement_key", ["replacement-synthetic-key", KEY])
+async def test_credential_configuration_change_denies_before_reservation(
+    scenario: Scenario,
+    replacement_key: str,
+) -> None:
+    approval = scenario.approve()
+    calls: list[SecretStr] = []
+
+    async def capture(
+        work: Workload, disclosure: Disclosure, credential: SecretStr
+    ) -> Report:
+        calls.append(credential)
+        return OK
+
+    replacement = PaidExecutor(
+        PaidConfiguration(enabled=True, credential=SecretStr(replacement_key)),
+        scenario.ledger,
+        (PRICE,),
+        capture,
+    )
+    result = await scenario.execute(approval, uuid4(), executor=replacement)
+    assert (result.code, len(calls)) == (Code.SCOPE, 0)
+    with scenario.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (0,)
+        database = "\n".join(db.iterdump())
+    assert KEY not in database and replacement_key not in database
+    assert scenario.ledger.summary().outstanding_holds == 0
+
+
+@pytest.mark.anyio
+async def test_restart_requires_new_run_but_does_not_require_credential_to_settle(
+    scenario: Scenario,
+) -> None:
+    approval, attempt = scenario.approve(), uuid4()
+    scenario.fake.report = UNKNOWN
+    assert (await scenario.execute(approval, attempt)).state == AttemptState.UNKNOWN
+
+    reopened = Ledger(
+        SQLiteStore(scenario.store.path), scenario.ledger.policy, scenario.clock
+    )
+    replacement = PaidExecutor(
+        PaidConfiguration(enabled=True, credential=SecretStr(KEY)),
+        reopened,
+        (PRICE,),
+        scenario.fake,
+    )
+    retry = await scenario.execute(approval, uuid4(), executor=replacement)
+    assert retry.code == Code.SCOPE and len(scenario.fake.calls) == 1
+    previous_terms = scenario.terms
+    preview = replacement.preview(previous_terms, [WORK])
+    with pytest.raises(Denied, match=Code.DUPLICATE_APPROVAL.value):
+        replacement.approve(previous_terms, [WORK], acknowledged=fingerprint(preview))
+
+    assert reopened.inspect(attempt).hold == 6
+    assert reopened.settle(attempt, OK) == AttemptState.SETTLED
+    assert reopened.summary().settled_estimate == 3
+    assert reopened.summary().outstanding_holds == 0
+
+    new_terms = previous_terms.model_copy(update={"request_id": uuid4()})
+    new_preview = replacement.preview(new_terms, [WORK])
+    with pytest.raises(Denied, match=Code.APPROVAL.value):
+        replacement.approve(new_terms, [WORK], acknowledged=fingerprint(preview))
+    renewed = replacement.approve(
+        new_terms, [WORK], acknowledged=fingerprint(new_preview)
+    )
+    scenario.fake.report = OK
+    result = await scenario.execute(
+        renewed, uuid4(), request_id=new_terms.request_id, executor=replacement
+    )
+    assert result.code == Code.SUCCESS and len(scenario.fake.calls) == 2
+    assert reopened.summary().settled_estimate == 6
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["unused", "exhausted", "unknown"])
+async def test_duplicate_approval_never_resets_request_limits(
+    scenario: Scenario,
+    state: str,
+) -> None:
+    scenario.terms = scenario.terms.model_copy(
+        update={
+            "max_attempts": 1,
+            "max_retries": 0,
+            "max_usage": Usage(input_tokens=4, output_tokens=0),
+        }
+    )
+    approval = scenario.approve()
+    if state != "unused":
+        scenario.fake.report = UNKNOWN if state == "unknown" else UNSENT
+        await scenario.execute(approval, uuid4())
+        assert (await scenario.execute(approval, uuid4())).code == Code.LIMIT
+
+    with pytest.raises(Denied, match=Code.DUPLICATE_APPROVAL.value):
+        scenario.approve()
+    # A modified acknowledgment and larger bounds cannot replace that grant either.
+    scenario.terms = scenario.terms.model_copy(
+        update={
+            "max_attempts": 2,
+            "max_retries": 1,
+            "max_usage": Usage(input_tokens=8, output_tokens=0),
+        }
+    )
+    with pytest.raises(Denied, match=Code.DUPLICATE_APPROVAL.value):
+        scenario.approve()
+    with scenario.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_approvals").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (
+            int(state != "unused"),
+        )
+    assert len(scenario.fake.calls) == int(state != "unused")
+    assert scenario.ledger.summary().outstanding_holds == (
+        6 if state == "unknown" else 0
+    )
+
+
+@pytest.mark.anyio
+async def test_concurrent_duplicate_acknowledgments_create_one_durable_grant(
+    scenario: Scenario,
+) -> None:
+    barrier = Barrier(2)
+
+    def grant() -> UUID | Code:
+        barrier.wait(timeout=3)
+        try:
+            return scenario.approve()
+        except Denied as failure:
+            return failure.code
+
+    outcomes = await asyncio.gather(asyncio.to_thread(grant), asyncio.to_thread(grant))
+    assert outcomes.count(Code.DUPLICATE_APPROVAL) == 1
+    with scenario.store.connect() as db:
+        (persisted,) = db.execute("SELECT id FROM paid_approvals").fetchall()
+    assert UUID(persisted[0]) in outcomes
+    assert not scenario.fake.calls
+
+
+@pytest.mark.parametrize(
+    "prices",
+    [
+        {"input_rate": 0},
+        {"input_rate": 0, "output_rate": 1},
+    ],
+)
+def test_price_must_charge_for_an_applicable_operation(prices: dict[str, int]) -> None:
+    with pytest.raises(ValidationError):
+        Price.model_validate({**PRICE.model_dump(), **prices})
+
+
+@pytest.mark.anyio
+async def test_zero_estimate_is_rejected_at_preview_and_reservation(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    approval = scenario.approve()
+    monkeypatch.setattr(Price, "estimate", lambda self, usage, batch_size: 0)
+    with pytest.raises(Denied, match=Code.PRICING.value):
+        scenario.executor.preview(scenario.terms, [WORK])
+    assert (await scenario.execute(approval, uuid4())).code == Code.PRICING
+    monkeypatch.undo()
+
+    disclosure = scenario.executor.preview(scenario.terms, [WORK]).operations[0]
+    monkeypatch.setattr(Price, "estimate", lambda self, usage, batch_size: 0)
+    with pytest.raises(Denied, match=Code.PRICING.value):
+        scenario.ledger.reserve(
+            uuid4(),
+            approval,
+            scenario.terms.request_id,
+            scenario.config.identity,
+            disclosure,
+            PRICE,
+        )
+    with scenario.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (0,)
+    assert not scenario.fake.calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("application_ceiling", [6, 100])
+async def test_exact_positive_budget_fit_then_exhaustion(
+    tmp_path: Path,
+    application_ceiling: int,
+) -> None:
+    s = Scenario(tmp_path / "exact.sqlite", Policy(ceiling=application_ceiling))
+    s.terms = s.terms.model_copy(update={"maximum_estimate": 6})
+    second_work = WORK.model_copy(update={"inputs": ("efgh",)})
+    approval = s.approve(WORK, second_work)
+    scenario_usage = Usage(input_tokens=4, output_tokens=0)
+    s.fake.report = Report(kind=ReportKind.SUCCESS, usage=scenario_usage)
+    first = await s.execute(approval, uuid4())
+    assert first.state == AttemptState.SETTLED
+    assert s.ledger.summary(approval).headroom == 0
+    assert (await s.execute(approval, uuid4(), second_work)).code == Code.BUDGET
+    if application_ceiling == 6:
+        new_request = uuid4()
+        other = s.approve(second_work, request_id=new_request)
+        assert s.ledger.summary().headroom == 0
+        assert (
+            await s.execute(other, uuid4(), second_work, request_id=new_request)
+        ).code == Code.BUDGET
+    with s.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (1,)
+    assert len(s.fake.calls) == 1
+
+
+@pytest.mark.anyio
+async def test_known_usage_may_settle_at_zero_without_being_unknown(
+    scenario: Scenario,
+) -> None:
+    approval, attempt = scenario.approve(), uuid4()
+    zero = Usage(input_tokens=0, output_tokens=0)
+    scenario.fake.report = Report(kind=ReportKind.SUCCESS, usage=zero)
+    assert (await scenario.execute(approval, attempt)).state == AttemptState.SETTLED
+    record = scenario.ledger.inspect(attempt)
+    assert (record.usage, record.settled_estimate, record.hold) == (zero, 0, 0)
+    assert scenario.ledger.summary().unknown_usage_count == 0
+    assert len(scenario.fake.calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("event", ["revoked", "expired", "cancelled"])
+async def test_submission_commit_linearizes_but_does_not_force_dispatch(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    event: str,
+) -> None:
+    approval, attempt = scenario.approve(), uuid4()
+    committed = asyncio.Event()
+    release, finished = Event(), Event()
+    loop = asyncio.get_running_loop()
+    original = scenario.ledger.begin_submission
+
+    def pause_after_commit(ident: UUID) -> None:
+        try:
+            original(ident)
+            loop.call_soon_threadsafe(committed.set)
+            assert release.wait(3)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(scenario.ledger, "begin_submission", pause_after_commit)
+    task = asyncio.create_task(scenario.execute(approval, attempt))
+    try:
+        await asyncio.wait_for(committed.wait(), 3)
+        record = scenario.ledger.inspect(attempt)
+        assert record.state == AttemptState.IN_FLIGHT and record.hold == 6
+        assert not scenario.fake.calls
+        if event == "cancelled":
+            task.cancel()
+        elif event == "expired":
+            scenario.clock.now = scenario.terms.deadline_ms
+        else:
+            scenario.ledger.close_approval(approval, "revoked")
+    finally:
+        release.set()
+
+    if event == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(finished.wait, 3)
+        assert not scenario.fake.calls
+        assert scenario.ledger.inspect(attempt).state == AttemptState.IN_FLIGHT
+        assert scenario.ledger.summary().outstanding_holds == 6
+        assert (await scenario.execute(approval, attempt)).code == Code.DUPLICATE
+    elif event == "expired":
+        result = await task
+        assert result.code == Code.DEADLINE and result.state == AttemptState.UNSENT
+        assert not scenario.fake.calls
+        assert scenario.ledger.summary().outstanding_holds == 0
+    else:
+        assert (await task).code == Code.SUCCESS
+        assert (await scenario.execute(approval, attempt)).code == Code.APPROVAL
+        assert len(scenario.fake.calls) == 1

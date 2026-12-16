@@ -7,7 +7,7 @@ SPENDING_MIGRATION = (
     )""",
     """CREATE TABLE paid_approvals (
         id TEXT PRIMARY KEY NOT NULL,
-        request_id TEXT NOT NULL,
+        request_id TEXT NOT NULL UNIQUE,
         disclosure_digest TEXT NOT NULL CHECK (length(disclosure_digest) = 64),
         manifest_json TEXT NOT NULL,
         issued_ms INTEGER NOT NULL,
@@ -23,7 +23,7 @@ SPENDING_MIGRATION = (
         batch_size INTEGER NOT NULL CHECK (batch_size BETWEEN 1 AND 128),
         input_bound INTEGER NOT NULL CHECK (input_bound > 0),
         output_bound INTEGER NOT NULL CHECK (output_bound >= 0),
-        reservation INTEGER NOT NULL CHECK (reservation >= 0),
+        reservation INTEGER NOT NULL CHECK (reservation > 0),
         reserved_ms INTEGER NOT NULL,
         submitted_ms INTEGER,
         updated_ms INTEGER NOT NULL,

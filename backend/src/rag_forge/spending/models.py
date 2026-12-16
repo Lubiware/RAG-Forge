@@ -146,7 +146,7 @@ class Disclosure(Contract):
     batch_size: int
     price_version: SafeID
     price_fingerprint: Digest
-    maximum_estimate: Money
+    maximum_estimate: Annotated[int, Field(gt=0, le=MAX_MONEY)]
     currency: Literal["USD"] = "USD"
 
 
@@ -161,6 +161,7 @@ class ApprovalTerms(Contract):
 
 
 class ApprovalDisclosure(Contract):
+    credential_configuration_id: UUID
     terms: ApprovalTerms
     operations: Annotated[tuple[Disclosure, ...], Field(min_length=1, max_length=128)]
 
@@ -196,6 +197,7 @@ class AttemptState(StrEnum):
 class Code(StrEnum):
     DISABLED = "paid_mode_disabled"
     APPROVAL = "approval_denied"
+    DUPLICATE_APPROVAL = "duplicate_request_approval"
     SCOPE = "scope_denied"
     LIMIT = "limit_exceeded"
     PRICING = "pricing_unavailable"

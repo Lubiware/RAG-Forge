@@ -2,6 +2,7 @@
 
 import os
 from re import fullmatch
+from uuid import UUID, uuid4
 
 from pydantic import PrivateAttr, SecretStr
 
@@ -11,6 +12,7 @@ from rag_forge.spending.models import Code, Contract, Denied
 class PaidConfiguration(Contract):
     enabled: bool = False
     _credential: SecretStr | None = PrivateAttr(default=None)
+    _identity: UUID = PrivateAttr(default_factory=uuid4)
 
     def __init__(
         self, *, enabled: bool = False, credential: SecretStr | None = None
@@ -43,3 +45,8 @@ class PaidConfiguration(Contract):
         if not self.enabled or self._credential is None:
             raise Denied(Code.DISABLED)
         return self._credential
+
+    @property
+    def identity(self) -> UUID:
+        """Random configuration identity, never derived from the credential."""
+        return self._identity

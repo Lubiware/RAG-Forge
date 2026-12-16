@@ -79,9 +79,10 @@ class Ledger:
                 (self.policy.model_dump_json(),),
             )
             self._require_policy(db)
-            db.execute(
+            if not db.execute(
                 """INSERT INTO paid_approvals
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'active')""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+                   ON CONFLICT(request_id) DO NOTHING""",
                 (
                     str(approval_id),
                     str(terms.request_id),
@@ -91,7 +92,8 @@ class Ledger:
                     terms.expires_ms,
                     terms.deadline_ms,
                 ),
-            )
+            ).rowcount:
+                raise Denied(Code.DUPLICATE_APPROVAL)
         return approval_id
 
     def close_approval(
@@ -213,6 +215,7 @@ class Ledger:
         attempt_id: UUID,
         approval_id: UUID,
         request_id: UUID,
+        credential_configuration_id: UUID,
         disclosure: Disclosure,
         price: Price,
     ) -> None:
@@ -226,10 +229,17 @@ class Ledger:
             if (
                 request_id != manifest.terms.request_id
                 or str(request_id) != approval["request_id"]
+                or credential_configuration_id != manifest.credential_configuration_id
                 or disclosure not in manifest.operations
                 or fingerprint(price) != disclosure.price_fingerprint
             ):
                 raise Denied(Code.SCOPE)
+            try:
+                estimate = price.estimate(disclosure.max_usage, disclosure.batch_size)
+            except ValueError:
+                raise Denied(Code.PRICING) from None
+            if estimate <= 0 or estimate != disclosure.maximum_estimate:
+                raise Denied(Code.PRICING)
             if db.execute(
                 "SELECT 1 FROM paid_attempts WHERE id = ?", (str(attempt_id),)
             ).fetchone():
@@ -253,7 +263,7 @@ class Ledger:
                 (manifest.terms.maximum_estimate, approval_id),
             ):
                 summary = self._financial_summary(db, limit, scope)
-                if disclosure.maximum_estimate > summary.headroom or summary.overrun:
+                if summary.exhausted or estimate > summary.headroom:
                     raise Denied(Code.BUDGET)
             self._active_approval(db, approval_id, self.clock_ms())
             db.execute(
@@ -269,7 +279,7 @@ class Ledger:
                     disclosure.batch_size,
                     disclosure.max_usage.input_tokens,
                     disclosure.max_usage.output_tokens,
-                    disclosure.maximum_estimate,
+                    estimate,
                     now,
                     now,
                 ),
@@ -308,7 +318,7 @@ class Ledger:
             raise Denied(Code.LIMIT)
 
     def begin_submission(self, attempt_id: UUID) -> None:
-        """Linearize send eligibility after reservation and before calling the transport."""
+        """Commit local send eligibility; later revocation is not a transport recall."""
         with self._write() as db:
             now = self.clock_ms()
             self._require_policy(db)

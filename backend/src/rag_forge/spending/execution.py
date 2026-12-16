@@ -97,6 +97,8 @@ class PaidExecutor:
             estimate = price.estimate(usage, batch_size)
         except ValueError:
             raise Denied(Code.PRICING) from None
+        if estimate <= 0:
+            raise Denied(Code.PRICING)
 
         payload = json.dumps(workload.inputs, separators=(",", ":"), ensure_ascii=False)
         scope = json.dumps(
@@ -140,7 +142,11 @@ class PaidExecutor:
             for op in operations
         ):
             raise Denied(Code.LIMIT)
-        return ApprovalDisclosure(terms=terms, operations=operations)
+        return ApprovalDisclosure(
+            credential_configuration_id=self._config.identity,
+            terms=terms,
+            operations=operations,
+        )
 
     def approve(
         self, terms: ApprovalTerms, workloads: Sequence[Workload], *, acknowledged: str
@@ -189,6 +195,7 @@ class PaidExecutor:
                     attempt_id,
                     approval_id,
                     request_id,
+                    self._config.identity,
                     disclosure,
                     price,
                 )
