@@ -243,6 +243,47 @@ This is not an OS sandbox. It does not cover pytest and plugin startup before th
 
 Keep the server on loopback. The API accepts Host values `127.0.0.1` and `localhost` and rejects nonlocal Origin values (allowed browser origins use HTTP port 8000). It does not enable CORS or expose financial mutations. The request-binding tests use a controlled in-process mutation; they do not satisfy the first-call, upload, or public-release security gates.
 
+## Repository secret scanning
+
+The [Secret scanning workflow](.github/workflows/secret-scanning.yml) uses the
+official [Gitleaks v8.30.1 release](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+without an external scanning service or license. It scans Git history on every
+pull request and push to `main`, including documentation-only changes. CI
+fetches full history and fails on findings or scan errors. It logs finding
+metadata, not secret values, and uploads no report.
+
+To run the same history scan locally, install the verified release for your
+platform and run this from the repository root in a full clone:
+
+```sh
+(
+  set -e
+  test "$(gitleaks version)" = "8.30.1"
+  test "$(git rev-parse --is-shallow-repository)" = false
+  test ! -e .gitleaksignore && test ! -L .gitleaksignore || exit 1
+  scan_dir=$(mktemp -d)
+  trap 'rm -rf -- "$scan_dir"' EXIT
+  printf '[extend]\nuseDefault = true\n' > "$scan_dir/rules.toml"
+  gitleaks git --config "$scan_dir/rules.toml" \
+    --gitleaks-ignore-path "$scan_dir" --ignore-gitleaks-allow \
+    --log-opts="--all --full-history --diff-merges=first-parent --no-ext-diff --no-textconv --text HEAD" \
+    --redact=100 --no-banner --no-color --verbose --exit-code=42 .
+)
+```
+
+This scans commits reachable from local refs and `HEAD`, not uncommitted files
+or unfetched refs. Keep databases and logs, private keys including `*.pem`,
+real environment files, uploads, reports and caches out of Git.
+[The ignore rules](.gitignore) preserve environment templates and reviewed
+project instructions while ignoring private Codex, Claude and Cursor state.
+Ignore rules do not remove files that are already tracked.
+
+If a scan flags a real credential, revoke or rotate it immediately and report
+the file, commit and credential type privately without copying the value.
+Deleting the file in a later commit does not revoke the credential or remove it
+from older commits and copies. Follow the [incident response guidance](docs/SECURITY.md#10-incident-response)
+before any history cleanup.
+
 ## License
 
 Original RAG Forge project material is licensed under the [MIT License](LICENSE). Third-party documentation, corpus content, and other third-party materials remain subject to their respective licenses and are not covered by RAG Forge's MIT License.
