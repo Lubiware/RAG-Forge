@@ -23,11 +23,17 @@ from rag_forge.providers.contracts import (
 from rag_forge.providers.openai_payload import (
     EMBEDDING_MODEL,
     GENERATION_MODEL,
+    AccountingMode,
     Prepared,
     prepare_embeddings,
     prepare_generation,
 )
-from rag_forge.providers.openai_transport import Value, _dispatch, check_environment
+from rag_forge.providers.openai_transport import (
+    FirstCallAuthorization,
+    Value,
+    _dispatch,
+    check_environment,
+)
 from rag_forge.query import RAGQuery
 from rag_forge.query_models import QueryRequest, QueryResult
 from rag_forge.retrieval import RankedPassage, SemanticRetrieval
@@ -140,19 +146,26 @@ class OpenAIIntegration:
         *,
         dimensions: int,
         output_limit: int,
-        transport_factory: Callable[[], httpx.MockTransport],
+        transport_factory: Callable[[], httpx.MockTransport] | None = None,
+        accounting: AccountingMode = AccountingMode.INTERCEPTED,
+        first_call: FirstCallAuthorization | None = None,
     ) -> None:
         if type(dimensions) is not int or not 1 <= dimensions <= 1536:
             raise ProviderError("Unsupported OpenAI dimensions")
         if type(output_limit) is not int or not 1 <= output_limit <= 2048:
             raise ProviderError("Unsupported OpenAI output cap")
+        if not isinstance(accounting, AccountingMode):
+            raise ProviderError("Unsupported OpenAI accounting mode")
         self._ledger = ledger
+        self._credential_configuration_id = config.identity
         self._executor = PaidExecutor(config, ledger, ())
         self._store = store
         self._index = index
         self._profile = IndexProfile(index.collection, EMBEDDING_MODEL, dimensions)
         self._output_limit = output_limit
         self._transport_factory = transport_factory
+        self._accounting = accounting
+        self._first_call = first_call
 
     @property
     def dimensions(self) -> int:
@@ -170,6 +183,7 @@ class OpenAIIntegration:
             (scope,),
             query=False,
             today=self._today(),
+            accounting=self._accounting,
         )
 
     def _scope(self, bases: tuple[str, ...]) -> tuple[RevisionScope, ...]:
@@ -185,6 +199,7 @@ class OpenAIIntegration:
             self._scope(bases),
             query=True,
             today=self._today(),
+            accounting=self._accounting,
         )
 
     def _generation(self, plan: QueryPlan, request: GenerationRequest) -> Prepared:
@@ -206,7 +221,13 @@ class OpenAIIntegration:
             or self._store.eligible_chunks(tuple(c.ref for c in chunks)) != chunks
         ):
             raise ProviderError("OpenAI evidence is no longer eligible")
-        return prepare_generation(request, self._output_limit, scope, self._today())
+        return prepare_generation(
+            request,
+            self._output_limit,
+            scope,
+            self._today(),
+            accounting=self._accounting,
+        )
 
     async def stage_document(
         self,
@@ -246,16 +267,28 @@ class OpenAIIntegration:
     async def _execute(
         self, prepared: Prepared, terms: ApprovalTerms, approval_id: UUID
     ) -> Value:
+        context = AttemptContext(terms.request_id, approval_id, uuid4())
+        if self._transport_factory is None and (
+            self._first_call is None
+            or not prepared.live_accounting
+            or not self._first_call.allows(context, self._credential_configuration_id)
+        ):
+            raise ProviderError("OpenAI live transport is not authorized")
+
         async def send(
             credential: SecretStr, permit: DispatchPermit
         ) -> ProviderReply[Value]:
             return await _dispatch(
-                prepared, credential, permit, self._transport_factory
+                prepared,
+                credential,
+                permit,
+                self._transport_factory,
+                first_call=self._first_call,
             )
 
         try:
             outcome, value = await self._executor.execute_prepared(
-                AttemptContext(terms.request_id, approval_id, uuid4()),
+                context,
                 prepared.disclosure,
                 prepared.price,
                 send,

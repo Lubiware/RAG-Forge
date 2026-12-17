@@ -4,8 +4,10 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from math import isfinite
 from typing import cast
+from uuid import UUID
 
 import httpx
 from openai import APITimeoutError, AsyncOpenAI, OpenAIError, omit
@@ -20,7 +22,12 @@ from rag_forge.providers.openai_payload import (
     canonical,
     payload_fingerprint,
 )
-from rag_forge.spending.execution import DispatchPermit, ProviderReply, claim_dispatch
+from rag_forge.spending.execution import (
+    AttemptContext,
+    DispatchPermit,
+    ProviderReply,
+    claim_dispatch,
+)
 from rag_forge.spending.models import Code, Denied, Report, ReportKind, Usage
 from rag_forge.structured_json import load_json
 
@@ -52,6 +59,24 @@ _HEADERS = frozenset(
 type Value = tuple[Vector, ...] | GenerationResponse
 
 
+@dataclass(frozen=True, slots=True)
+class FirstCallAuthorization:
+    """Trusted operator sign-off for one global Standard run after first-call review."""
+
+    request_id: UUID
+    approval_id: UUID
+    credential_configuration_id: UUID
+
+    def allows(
+        self, context: AttemptContext, credential_configuration_id: UUID
+    ) -> bool:
+        return (
+            self.request_id == context.request_id
+            and self.approval_id == context.approval_id
+            and self.credential_configuration_id == credential_configuration_id
+        )
+
+
 def check_environment() -> None:
     # This SDK merges arbitrary inherited headers even with default_headers set.
     if "OPENAI_CUSTOM_HEADERS" in os.environ:
@@ -74,17 +99,27 @@ class _OneShot(httpx.AsyncBaseTransport):
         prepared: Prepared,
         key: str,
         permit: DispatchPermit,
+        *,
+        first_call: FirstCallAuthorization | None = None,
     ) -> None:
         self._inner = inner
         self._prepared = prepared
         self._authorization = f"Bearer {key}"
         self._permit = permit
+        self._first_call = first_call
         self.dispatched = False
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        live_allowed = (
+            self._first_call is not None
+            and self._prepared.live_accounting
+            and self._first_call.allows(
+                self._permit.context, self._permit.credential_configuration_id
+            )
+        )
         if (
             self.dispatched
-            or not isinstance(self._inner, httpx.MockTransport)
+            or (not isinstance(self._inner, httpx.MockTransport) and not live_allowed)
             or self._prepared.path not in (EMBEDDING_PATH, GENERATION_PATH)
             or str(request.url) != _BASE + self._prepared.path
             or request.method != "POST"
@@ -236,8 +271,10 @@ def _normalize(raw: bytes, prepared: Prepared) -> ProviderReply[Value]:
             raise ValueError  # No reliable pricing for a different response model.
         generation = prepared.path == GENERATION_PATH
         usage = _usage(data, generation)
-        if generation and data.get("service_tier") not in (None, "default"):
-            raise ValueError
+        if generation:
+            tier = data.get("service_tier")
+            if tier != "default" and (prepared.live_accounting or tier is not None):
+                raise ValueError
     except (ValueError, KeyError, TypeError, RecursionError):
         return ProviderReply(Report(kind=ReportKind.UNKNOWN))
     try:
@@ -260,7 +297,9 @@ async def _dispatch(
     prepared: Prepared,
     credential: SecretStr,
     permit: DispatchPermit,
-    transport_factory: Callable[[], httpx.MockTransport],
+    transport_factory: Callable[[], httpx.MockTransport] | None,
+    *,
+    first_call: FirstCallAuthorization | None = None,
 ) -> ProviderReply[Value]:
     reply: ProviderReply[Value] | None = None
     guard: _OneShot | None = None
@@ -268,7 +307,22 @@ async def _dispatch(
         check_environment()
         _disable_wire_logs()
         key = credential.get_secret_value()
-        guard = _OneShot(transport_factory(), prepared, key, permit)
+        if transport_factory is None:
+            if (
+                first_call is None
+                or not prepared.live_accounting
+                or not first_call.allows(
+                    permit.context, permit.credential_configuration_id
+                )
+            ):
+                raise ProviderError("OpenAI live transport is not authorized")
+            inner = httpx.AsyncHTTPTransport(
+                verify=True, retries=0, trust_env=False, proxy=None
+            )
+            guard = _OneShot(inner, prepared, key, permit, first_call=first_call)
+        else:
+            # Injected transports are mock-only, even with first-call sign-off.
+            guard = _OneShot(transport_factory(), prepared, key, permit)
         timeout = min(
             2.0, max(0.001, permit.deadline - asyncio.get_running_loop().time())
         )

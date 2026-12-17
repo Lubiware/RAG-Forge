@@ -64,6 +64,8 @@ class Price(Contract):
         "synthetic_fixture",
         "openai_standard_uncached_text",
         "openai_standard_text_ceiling",
+        "openai_live_global_standard_text_ceiling",
+        "openai_live_global_standard_embedding",
     ] = "synthetic_fixture"
 
     @model_validator(mode="after")

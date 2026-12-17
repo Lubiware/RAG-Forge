@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from enum import StrEnum
 
 from rag_forge.ingestion.models import RevisionScope
 from rag_forge.providers.contracts import GenerationRequest, ProviderError
@@ -20,10 +21,16 @@ EMBEDDING_BATCH_LIMIT = 32
 GENERATION_PAYLOAD_BYTES = 8192
 # Only an intercepted accounting scenario, not a provider-enforced input cap.
 INTERCEPTED_GENERATION_INPUT = 8192
+LIVE_GENERATION_INPUT = 922_000
 PRICE_SOURCE = "developers.openai.com/api/docs/pricing"
 PRICE_REVIEWED = date(2026, 12, 17)
 GENERATION_PRICE_REVIEW_BY = date(2027, 1, 17)
 EMBEDDING_PRICE_REVIEW_BY = date(2027, 3, 17)
+
+
+class AccountingMode(StrEnum):
+    INTERCEPTED = "intercepted"
+    LIVE = "live"
 
 
 def canonical(value: object) -> bytes:
@@ -47,6 +54,30 @@ class Prepared:
     path: str
     body: bytes = field(repr=False)
 
+    @property
+    def live_accounting(self) -> bool:
+        """Both the bound and the mode-specific price must follow the permit."""
+        disclosure = self.disclosure
+        generation = self.path == GENERATION_PATH
+        return (
+            self.path in (GENERATION_PATH, EMBEDDING_PATH)
+            and self.price.assumptions
+            == (
+                "openai_live_global_standard_text_ceiling"
+                if generation
+                else "openai_live_global_standard_embedding"
+            )
+            and disclosure.model
+            == (GENERATION_MODEL if generation else EMBEDDING_MODEL)
+            and disclosure.max_usage.input_tokens
+            == (
+                LIVE_GENERATION_INPUT
+                if generation
+                else disclosure.batch_size * EMBEDDING_INPUT_LIMIT
+            )
+            and fingerprint(self.price) == disclosure.price_fingerprint
+        )
+
 
 def _prepared(
     operation: Operation,
@@ -57,6 +88,7 @@ def _prepared(
     batch: int,
     today: date,
     categories: tuple[str, ...],
+    accounting: AccountingMode,
 ) -> Prepared:
     generation = operation == Operation.GENERATION
     review_by = GENERATION_PRICE_REVIEW_BY if generation else EMBEDDING_PRICE_REVIEW_BY
@@ -64,12 +96,14 @@ def _prepared(
         raise ProviderError("OpenAI pricing requires review")
     if not scope or not any(item.revisions for item in scope):
         raise ProviderError("OpenAI operation requires an authoritative revision scope")
+    version = (
+        "openai-luna-standard-ceiling-2026-12-17"
+        if generation
+        else "openai-embedding-standard-2026-12-17"
+    )
+    live = accounting is AccountingMode.LIVE
     price = Price(
-        version=(
-            "openai-luna-standard-ceiling-2026-12-17"
-            if generation
-            else "openai-embedding-standard-2026-12-17"
-        ),
+        version=f"{version}-live" if live else version,
         provider="openai",
         model=body["model"],
         operation=operation,
@@ -80,6 +114,12 @@ def _prepared(
         source=PRICE_SOURCE,
         effective_on=PRICE_REVIEWED,
         assumptions=(
+            "openai_live_global_standard_text_ceiling"
+            if generation
+            else "openai_live_global_standard_embedding"
+        )
+        if live
+        else (
             "openai_standard_text_ceiling"
             if generation
             else "openai_standard_uncached_text"
@@ -127,6 +167,7 @@ def prepare_embeddings(
     *,
     query: bool,
     today: date,
+    accounting: AccountingMode = AccountingMode.INTERCEPTED,
 ) -> Prepared:
     if not 1 <= len(texts) <= EMBEDDING_BATCH_LIMIT or (query and len(texts) != 1):
         raise ProviderError("Unsupported OpenAI embedding batch")
@@ -153,6 +194,7 @@ def prepare_embeddings(
         len(texts),
         today,
         ("query_text",) if query else ("selected_document_text",),
+        accounting,
     )
 
 
@@ -161,6 +203,8 @@ def prepare_generation(
     output_limit: int,
     scope: tuple[RevisionScope, ...],
     today: date,
+    *,
+    accounting: AccountingMode = AccountingMode.INTERCEPTED,
 ) -> Prepared:
     if type(output_limit) is not int or not 1 <= output_limit <= 2048:
         raise ProviderError("Unsupported OpenAI output cap")
@@ -186,15 +230,21 @@ def prepare_generation(
         "json" in m["content"].lower() for m in messages
     ):
         raise ProviderError("Unsupported OpenAI message envelope")
-    # Chat Completions does not enforce the small input allowance or expose a
-    # matching exact count. The HTTP layer permits only an intercepted transport.
+    # The live reservation uses the documented model input maximum over the
+    # whole formatted prompt; it is not a count derived from the JSON bytes.
+    input_bound = (
+        LIVE_GENERATION_INPUT
+        if accounting is AccountingMode.LIVE
+        else INTERCEPTED_GENERATION_INPUT
+    )
     return _prepared(
         Operation.GENERATION,
         GENERATION_PATH,
         body,
         scope,
-        Usage(input_tokens=INTERCEPTED_GENERATION_INPUT, output_tokens=output_limit),
+        Usage(input_tokens=input_bound, output_tokens=output_limit),
         1,
         today,
         ("question", "selected_evidence", "effective_instructions"),
+        accounting,
     )

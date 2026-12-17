@@ -26,8 +26,13 @@ from rag_forge.providers.openai_payload import (
     EMBEDDING_MODEL,
     EMBEDDING_PRICE_REVIEW_BY,
     GENERATION_MODEL,
+    LIVE_GENERATION_INPUT,
+    AccountingMode,
 )
-from rag_forge.providers.openai_transport import ATTEMPT_EXTENSION
+from rag_forge.providers.openai_transport import (
+    ATTEMPT_EXTENSION,
+    FirstCallAuthorization,
+)
 from rag_forge.query_models import QueryRequest
 from rag_forge.retrieval import RankedPassage
 from rag_forge.spending.credentials import PaidConfiguration
@@ -134,6 +139,7 @@ class Harness:
         dimensions: int = 2,
         output_limit: int = 128,
         config: PaidConfiguration | None = None,
+        accounting: AccountingMode = AccountingMode.INTERCEPTED,
     ) -> OpenAIIntegration:
         return OpenAIIntegration(
             config or self.config,
@@ -143,6 +149,7 @@ class Harness:
             dimensions=dimensions,
             output_limit=output_limit,
             transport_factory=self.transport,
+            accounting=accounting,
         )
 
     def transport(self) -> httpx.MockTransport:
@@ -632,7 +639,9 @@ async def test_one_shot_guard_rejects_modified_or_replayed_dispatch(
             request()
         )
 
-    fabricated = DispatchPermit(context, prepared.disclosure, loop.time() + 2)
+    fabricated = DispatchPermit(
+        context, prepared.disclosure, loop.time() + 2, demo.config.identity
+    )
     with pytest.raises(httpx.RequestError):
         await forward(fabricated)
 
@@ -1043,3 +1052,323 @@ async def test_revoked_before_final_admission_cannot_reach_sdk(
     assert not demo.calls and demo.closed == 0
     with demo.sqlite.connect() as db:
         assert db.execute("SELECT state FROM paid_attempts").fetchall() == [("unsent",)]
+
+
+LIVE_QUERY_INPUT = 930_192
+LIVE_GENERATION_ESTIMATE = 461_096_000
+LIVE_QUERY_ESTIMATE = 461_259_840
+
+
+async def live_plan(
+    path: Path, index: FixtureIndex, *, policy: Policy | None = None
+) -> tuple[Harness, QueryPlan]:
+    demo = Harness(
+        path,
+        index,
+        policy=policy
+        if policy is not None
+        else Policy(
+            ceiling=LIVE_QUERY_ESTIMATE, max_input_tokens=LIVE_GENERATION_INPUT
+        ),
+    )
+    demo.provider = demo.integration(accounting=AccountingMode.LIVE)
+    document = await demo.stage()
+    # Seed local eligible evidence without a paid operation; this suite tests the query run.
+    demo.store.publish(document.revision)
+    demo.index.rank.return_value = (RankedPoint(document.revision.chunks[0].ref, 1),)
+    plan = demo.query_plan(document.revision)
+    return demo, replace(
+        plan,
+        terms=plan.terms.model_copy(
+            update={
+                "max_usage": Usage(input_tokens=LIVE_QUERY_INPUT, output_tokens=128),
+                "maximum_estimate": LIVE_QUERY_ESTIMATE,
+            }
+        ),
+    )
+
+
+def unmocked_integration(
+    demo: Harness,
+    *,
+    accounting: AccountingMode = AccountingMode.LIVE,
+    first_call: FirstCallAuthorization | None = None,
+) -> OpenAIIntegration:
+    return OpenAIIntegration(
+        demo.config,
+        demo.ledger,
+        demo.store,
+        demo.index,
+        dimensions=2,
+        output_limit=128,
+        accounting=accounting,
+        first_call=first_call,
+    )
+
+
+async def test_live_preview_prices_exact_bounds_and_is_separate_from_interception(
+    tmp_path: Path,
+    demo: Harness,
+) -> None:
+    demo, plan = await live_plan(tmp_path / "isolated.sqlite", demo.index)
+    live = demo.provider.preview(plan)
+    intercepted = demo.integration().preview(plan)
+    assert fingerprint(live) != fingerprint(intercepted)
+    for approved, mocked in zip(
+        sorted(live.operations, key=lambda op: op.operation),
+        sorted(intercepted.operations, key=lambda op: op.operation),
+        strict=True,
+    ):
+        assert approved.payload_fingerprint == mocked.payload_fingerprint
+        assert approved.price_fingerprint != mocked.price_fingerprint
+        assert approved.price_version.endswith(
+            "-live"
+        ) and not mocked.price_version.endswith("-live")
+
+    operations = {op.operation.value: op for op in live.operations}
+    generation = operations["generation"]
+    query = operations["query_embedding"]
+    assert generation.max_usage == Usage(input_tokens=922_000, output_tokens=128)
+    assert generation.maximum_estimate == 461_096_000
+    assert query.max_usage == Usage(input_tokens=8192, output_tokens=0)
+    assert query.maximum_estimate == 163_840
+    assert generation.maximum_estimate + query.maximum_estimate == LIVE_QUERY_ESTIMATE
+    assert sum(op.max_usage.input_tokens for op in live.operations) == LIVE_QUERY_INPUT
+    demo.approve(plan)
+    assert not demo.calls and demo.ledger.summary().outstanding_holds == 0
+
+
+@pytest.mark.parametrize("limit", ["default_input", "aggregate", "output", "budget"])
+async def test_live_preview_denies_insufficient_policy_or_approval(
+    tmp_path: Path, demo: Harness, limit: str
+) -> None:
+    policy = Policy(
+        ceiling=LIVE_QUERY_ESTIMATE - int(limit == "budget"),
+        max_input_tokens=16_384 if limit == "default_input" else LIVE_GENERATION_INPUT,
+        max_output_tokens=127 if limit == "output" else 128,
+    )
+    demo, plan = await live_plan(tmp_path / "policy.sqlite", demo.index, policy=policy)
+    if limit in ("aggregate", "budget"):
+        terms = plan.terms.model_copy(
+            update={
+                "max_usage": Usage(
+                    input_tokens=LIVE_QUERY_INPUT - int(limit == "aggregate"),
+                    output_tokens=128,
+                ),
+                "maximum_estimate": policy.ceiling,
+            }
+        )
+        plan = replace(plan, terms=terms)
+    with pytest.raises(Denied, match=Code.LIMIT.value):
+        demo.provider.preview(plan)
+    with pytest.raises(Denied, match=Code.LIMIT.value):
+        demo.provider.approve(plan, acknowledged="not-an-approval")
+    assert not demo.calls
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_approvals").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (0,)
+
+
+async def test_live_policy_does_not_replace_an_existing_durable_policy(
+    tmp_path: Path,
+    demo: Harness,
+) -> None:
+    old, plan = await live_plan(
+        tmp_path / "pinned.sqlite",
+        demo.index,
+        policy=Policy(ceiling=LIVE_QUERY_ESTIMATE),
+    )
+    intercepted = old.integration()
+    intercepted.approve(plan, acknowledged=fingerprint(intercepted.preview(plan)))
+
+    requested = Policy(
+        ceiling=LIVE_QUERY_ESTIMATE, max_input_tokens=LIVE_GENERATION_INPUT
+    )
+    reconfigured = Ledger(old.sqlite, requested, lambda: NOW)
+    live = OpenAIIntegration(
+        old.config,
+        reconfigured,
+        old.store,
+        old.index,
+        dimensions=2,
+        output_limit=128,
+        accounting=AccountingMode.LIVE,
+    )
+    fresh = replace(plan, terms=plan.terms.model_copy(update={"request_id": uuid4()}))
+    with pytest.raises(Denied, match=Code.STORAGE.value):
+        live.approve(fresh, acknowledged=fingerprint(live.preview(fresh)))
+    with old.sqlite.connect() as db:
+        (pinned,) = db.execute("SELECT policy_json FROM spending_policy").fetchone()
+        assert Policy.model_validate_json(pinned) == old.ledger.policy
+        assert db.execute("SELECT COUNT(*) FROM paid_approvals").fetchone() == (1,)
+    assert not old.calls
+
+
+async def test_live_query_does_not_dispatch_with_insufficient_remaining_budget(
+    tmp_path: Path, demo: Harness
+) -> None:
+    demo, plan = await live_plan(tmp_path / "headroom.sqlite", demo.index)
+    first = demo.approve(plan)
+    second_plan = replace(
+        plan, terms=plan.terms.model_copy(update={"request_id": uuid4()})
+    )
+    second = demo.approve(second_plan)
+    reply = completion('{"outcome":"insufficient_evidence"}')
+    del reply["usage"]
+    demo.reply = lambda req: httpx.Response(
+        200, json=reply if req.url.path.endswith("completions") else embedding([1, 0])
+    )
+
+    assert (await demo.provider.query(plan, first)).outcome == "failed"
+    assert len(demo.calls) == 2
+    assert demo.ledger.summary().outstanding_holds == LIVE_GENERATION_ESTIMATE
+    demo.index.rank.reset_mock()
+    assert (await demo.provider.query(second_plan, second)).outcome == "failed"
+    assert len(demo.calls) == 2
+    demo.index.rank.assert_not_awaited()
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (2,)
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "no_signoff",
+        "wrong_run",
+        "wrong_approval",
+        "wrong_credential",
+        "intercepted_grant",
+        "intercepted_mode",
+    ],
+)
+async def test_external_transport_cannot_be_constructed_without_live_authority(
+    tmp_path: Path, demo: Harness, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    demo, plan = await live_plan(tmp_path / "denied.sqlite", demo.index)
+    if condition in ("intercepted_grant", "intercepted_mode"):
+        approved_by = demo.integration()
+        approval = approved_by.approve(
+            plan, acknowledged=fingerprint(approved_by.preview(plan))
+        )
+    else:
+        approval = demo.approve(plan)
+
+    gate = FirstCallAuthorization(
+        uuid4() if condition == "wrong_run" else plan.terms.request_id,
+        uuid4() if condition == "wrong_approval" else approval,
+        uuid4() if condition == "wrong_credential" else demo.config.identity,
+    )
+
+    def must_not_construct(**kwargs):
+        pytest.fail("Unauthorized live transport construction")
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", must_not_construct)
+    provider = unmocked_integration(
+        demo,
+        accounting=(
+            AccountingMode.INTERCEPTED
+            if condition == "intercepted_mode"
+            else AccountingMode.LIVE
+        ),
+        first_call=None if condition == "no_signoff" else gate,
+    )
+    result = await provider.query(plan, approval)
+    assert result.outcome == "failed" and not demo.calls
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    "response", ["known", "unknown", "overrun", "wrong_tier", "timeout", "cancel"]
+)
+async def test_opt_in_live_transport_config_and_accounting_are_network_denied(
+    tmp_path: Path, demo: Harness, monkeypatch: pytest.MonkeyPatch, response: str
+) -> None:
+    from rag_forge.providers import openai_transport
+
+    demo, plan = await live_plan(tmp_path / "transport.sqlite", demo.index)
+    approval = demo.approve(plan)
+    first_call = FirstCallAuthorization(
+        plan.terms.request_id, approval, demo.config.identity
+    )
+    reply = completion('{"outcome":"insufficient_evidence"}')
+    if response == "unknown":
+        del reply["usage"]
+    elif response == "overrun":
+        reply["usage"].update(
+            prompt_tokens=922_001, completion_tokens=128, total_tokens=922_129
+        )
+    elif response == "wrong_tier":
+        reply["service_tier"] = "priority"
+    demo.reply = lambda req: httpx.Response(
+        200, json=reply if req.url.path.endswith("completions") else embedding([1, 0])
+    )
+    entered = asyncio.Event()
+    constructors: list[dict] = []
+    closed: list[bool] = []
+    sdk_options: list[dict] = []
+    actual_sdk = openai_transport.AsyncOpenAI
+
+    def sdk(**options):
+        sdk_options.append(options)
+        return actual_sdk(**options)
+
+    class NoNetworkTransport(httpx.AsyncBaseTransport):
+        def __init__(self, **kwargs):
+            constructors.append(kwargs)
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            reply = demo.handle(request)
+            if request.url.path.endswith("completions"):
+                if response == "timeout":
+                    raise httpx.ReadTimeout("synthetic transport timeout")
+                if response == "cancel":
+                    entered.set()
+                    await asyncio.Event().wait()
+            return reply
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", NoNetworkTransport)
+    monkeypatch.setattr(openai_transport, "AsyncOpenAI", sdk)
+    provider = unmocked_integration(demo, first_call=first_call)
+    task = asyncio.create_task(provider.query(plan, approval))
+    if response == "cancel":
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await task
+        assert result.outcome == (
+            "insufficient_evidence" if response == "known" else "failed"
+        )
+
+    assert (
+        constructors == [dict(verify=True, retries=0, trust_env=False, proxy=None)] * 2
+    )
+    assert len(closed) == len(sdk_options) == len(demo.calls) == 2
+    for options in sdk_options:
+        assert options["max_retries"] == 0
+        assert options["base_url"] == "https://api.openai.com/v1"
+        assert options["api_key"] == KEY and 0 < options["timeout"] <= 2
+        client = options["http_client"]
+        assert client.is_closed and not client.follow_redirects and not client.trust_env
+    contexts = [request.extensions[ATTEMPT_EXTENSION] for request in demo.calls]
+    assert all(
+        c.approval_id == approval and c.request_id == plan.terms.request_id
+        for c in contexts
+    )
+    assert contexts[0].attempt_id != contexts[1].attempt_id
+    generation = demo.ledger.inspect(contexts[1].attempt_id)
+    if response == "known":
+        assert generation.state == AttemptState.SETTLED and generation.hold == 0
+        assert generation.settled_estimate == 6500
+    elif response == "overrun":
+        assert generation.state == AttemptState.SETTLED and generation.hold == 0
+        assert generation.settled_estimate == LIVE_GENERATION_ESTIMATE + 500
+        assert generation.usage == Usage(input_tokens=922_001, output_tokens=128)
+    else:
+        assert generation.state == AttemptState.UNKNOWN
+        assert generation.hold == LIVE_GENERATION_ESTIMATE

@@ -60,6 +60,7 @@ class DispatchPermit:
     context: AttemptContext
     disclosure: Disclosure
     deadline: float
+    credential_configuration_id: UUID
 
 
 @dataclass(slots=True)
@@ -391,7 +392,9 @@ class PaidExecutor:
                     raise asyncio.CancelledError
 
                 sent = True
-                permit = DispatchPermit(context, disclosure, deadline)
+                permit = DispatchPermit(
+                    context, disclosure, deadline, self._config.identity
+                )
                 token = _active_dispatch.set(_ActiveDispatch(permit, caller))
                 try:
                     report = Report.model_validate(await invoke(credential, permit))
