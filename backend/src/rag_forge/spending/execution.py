@@ -1,9 +1,11 @@
-"""Single fake-only execution boundary for a reserved provider attempt."""
+"""Single financial execution boundary for reserved provider attempts."""
 
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID
@@ -44,13 +46,66 @@ class SyntheticTransport(Protocol):
     ) -> Report: ...
 
 
+@dataclass(frozen=True, slots=True)
+class AttemptContext:
+    request_id: UUID
+    approval_id: UUID
+    attempt_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchPermit:
+    """Immutable handoff; a value is not authority without the active execution."""
+
+    context: AttemptContext
+    disclosure: Disclosure
+    deadline: float
+    credential_configuration_id: UUID
+
+
+@dataclass(slots=True)
+class _ActiveDispatch:
+    permit: DispatchPermit
+    task: asyncio.Task
+    claimed: bool = False
+
+
+_active_dispatch: ContextVar[_ActiveDispatch | None] = ContextVar(
+    "paid_dispatch", default=None
+)
+
+
+def claim_dispatch(permit: DispatchPermit, disclosure: Disclosure) -> AttemptContext:
+    """Consume only the original permit in its issuing task before forwarding."""
+    active = _active_dispatch.get()
+    if (
+        active is None
+        or active.permit is not permit
+        or active.task is not asyncio.current_task()
+        or permit.disclosure != disclosure
+        or active.claimed
+    ):
+        raise Denied(Code.APPROVAL)
+    if asyncio.get_running_loop().time() >= permit.deadline:
+        raise TimeoutError
+    # No await between validation and consumption; only the issuing task can claim.
+    active.claimed = True
+    return permit.context
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderReply[T]:
+    report: Report
+    value: T | None = field(default=None, repr=False)
+
+
 class PaidExecutor:
     def __init__(
         self,
         config: PaidConfiguration,
         ledger: Ledger,
         prices: Sequence[Price],
-        transport: SyntheticTransport,
+        transport: SyntheticTransport | None = None,
     ) -> None:
         self._config = config
         self._ledger = ledger
@@ -91,7 +146,11 @@ class PaidExecutor:
             (workload.provider, workload.model, workload.operation)
         )
         today = datetime.fromtimestamp(self._ledger.clock_ms() // 1_000, UTC).date()
-        if price is None or price.effective_on > today:
+        if (
+            price is None
+            or price.assumptions != "synthetic_fixture"
+            or price.effective_on > today
+        ):
             raise Denied(Code.PRICING)
         try:
             estimate = price.estimate(usage, batch_size)
@@ -124,12 +183,73 @@ class PaidExecutor:
     def preview(
         self, terms: ApprovalTerms, workloads: Sequence[Workload]
     ) -> ApprovalDisclosure:
-        """Describe effective operations and bounds without granting or sending anything."""
-        if not 1 <= len(workloads) <= self._ledger.policy.max_attempts:
+        return self._preview(terms, tuple(self._prepare(work)[0] for work in workloads))
+
+    def preview_prepared(
+        self, terms: ApprovalTerms, operations: Sequence[tuple[Disclosure, Price]]
+    ) -> ApprovalDisclosure:
+        """Check that each required step fits without promising available headroom."""
+        terms = ApprovalTerms.model_validate(terms)
+        self._ledger.validate_grant_terms(terms, self._ledger.clock_ms())
+        disclosures = tuple(disclosure for disclosure, _ in operations)
+        preview = self._preview(terms, disclosures)
+        if (
+            len(disclosures) > terms.max_attempts
+            or sum(d.max_usage.input_tokens for d in disclosures)
+            > terms.max_usage.input_tokens
+            or sum(d.max_usage.output_tokens for d in disclosures)
+            > terms.max_usage.output_tokens
+            or sum(d.maximum_estimate for d in disclosures) > terms.maximum_estimate
+        ):
             raise Denied(Code.LIMIT)
-        operations = tuple(
-            sorted((self._prepare(work)[0] for work in workloads), key=fingerprint)
-        )
+        for disclosure, price in operations:
+            self._validate_prepared(disclosure, price)
+        return preview
+
+    def _validate_bounds(self, disclosure: Disclosure) -> None:
+        policy = self._ledger.policy
+        if (
+            not 1 <= disclosure.batch_size <= policy.max_batch_size
+            or not 1 <= disclosure.max_usage.input_tokens <= policy.max_input_tokens
+            or disclosure.max_usage.output_tokens > policy.max_output_tokens
+        ):
+            raise Denied(Code.LIMIT)
+
+    def _validate_prepared(self, disclosure: Disclosure, price: Price) -> None:
+        self._validate_bounds(disclosure)
+        today = datetime.fromtimestamp(self._ledger.clock_ms() // 1_000, UTC).date()
+        try:
+            price = Price.model_validate(price)
+            if (
+                (
+                    price.provider,
+                    price.model,
+                    price.operation,
+                    price.currency,
+                    price.version,
+                )
+                != (
+                    disclosure.provider,
+                    disclosure.model,
+                    disclosure.operation,
+                    disclosure.currency,
+                    disclosure.price_version,
+                )
+                or price.effective_on > today
+                or fingerprint(price) != disclosure.price_fingerprint
+                or price.estimate(disclosure.max_usage, disclosure.batch_size)
+                != disclosure.maximum_estimate
+            ):
+                raise Denied(Code.PRICING)
+        except ValueError:
+            raise Denied(Code.PRICING) from None
+
+    def _preview(
+        self, terms: ApprovalTerms, disclosures: Sequence[Disclosure]
+    ) -> ApprovalDisclosure:
+        if not 1 <= len(disclosures) <= self._ledger.policy.max_attempts:
+            raise Denied(Code.LIMIT)
+        operations = tuple(sorted(disclosures, key=fingerprint))
         if (
             len(set(operations)) != len(operations)
             or len({op.provider for op in operations}) != 1
@@ -163,7 +283,70 @@ class PaidExecutor:
         request_id: UUID,
         workload: Workload,
     ) -> Outcome:
+        transport = self._transport
+        if transport is None:
+            return Outcome(attempt_id=attempt_id, code=Code.DISABLED)
+
+        async def invoke(credential: SecretStr, permit: DispatchPermit) -> Report:
+            return await transport(workload, permit.disclosure, credential)
+
+        return await self._execute_attempt(
+            AttemptContext(request_id, approval_id, attempt_id),
+            lambda: self._prepare(workload),
+            invoke,
+        )
+
+    def approve_prepared(
+        self,
+        terms: ApprovalTerms,
+        operations: Sequence[tuple[Disclosure, Price]],
+        *,
+        acknowledged: str,
+    ) -> UUID:
+        self._config.for_transport()
+        return self._ledger.grant(
+            self.preview_prepared(terms, operations), acknowledged
+        )
+
+    async def execute_prepared[T](
+        self,
+        context: AttemptContext,
+        disclosure: Disclosure,
+        price: Price,
+        invoke: Callable[[SecretStr, DispatchPermit], Awaitable[ProviderReply[T]]],
+    ) -> tuple[Outcome, T | None]:
+        value: T | None = None
+
+        async def send(credential: SecretStr, permit: DispatchPermit) -> Report:
+            nonlocal value
+            result = await invoke(credential, permit)
+            value = result.value
+            return result.report
+
+        def prepare() -> tuple[Disclosure, Price]:
+            self._validate_prepared(disclosure, price)
+            return disclosure, price
+
+        outcome = await self._execute_attempt(context, prepare, send)
+        return (
+            outcome,
+            value
+            if outcome.code == Code.SUCCESS and outcome.state == AttemptState.SETTLED
+            else None,
+        )
+
+    async def _execute_attempt(
+        self,
+        context: AttemptContext,
+        prepare: Callable[[], tuple[Disclosure, Price]],
+        invoke: Callable[[SecretStr, DispatchPermit], Awaitable[Report]],
+    ) -> Outcome:
         """Call transport once at most, after both durable admission decisions."""
+        attempt_id, approval_id, request_id = (
+            context.attempt_id,
+            context.approval_id,
+            context.request_id,
+        )
         loop = asyncio.get_running_loop()
         caller = asyncio.current_task()
         assert caller is not None
@@ -176,7 +359,8 @@ class PaidExecutor:
         )
         try:
             credential = self._config.for_transport()
-            disclosure, price = self._prepare(workload)
+            disclosure, price = prepare()
+            self._validate_bounds(disclosure)
             async with phase:
                 deadline_ms = await asyncio.to_thread(
                     self._ledger.deadline, approval_id, request_id
@@ -208,9 +392,14 @@ class PaidExecutor:
                     raise asyncio.CancelledError
 
                 sent = True
-                report = Report.model_validate(
-                    await self._transport(workload, disclosure, credential)
+                permit = DispatchPermit(
+                    context, disclosure, deadline, self._config.identity
                 )
+                token = _active_dispatch.set(_ActiveDispatch(permit, caller))
+                try:
+                    report = Report.model_validate(await invoke(credential, permit))
+                finally:
+                    _active_dispatch.reset(token)
         except asyncio.CancelledError:
             if sent:
                 await self._settle(

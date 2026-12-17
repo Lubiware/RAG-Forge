@@ -52,14 +52,38 @@ class FixtureIngestion:
     async def ingest(
         self, base_id: str, fixture: TextFixture, config: Chunking = Chunking()
     ) -> FixtureRevision:
-        passages = chunk_text(extract_text(fixture), config)
         profile = embedding_profile(self._index.collection, self._embedder)
+        revision = await self._stage(base_id, fixture, config, profile)
+        return await self._complete_staged(revision, profile)
+
+    async def stage(
+        self, base_id: str, fixture: TextFixture, config: Chunking = Chunking()
+    ) -> FixtureRevision:
+        profile = embedding_profile(self._index.collection, self._embedder)
+        return await self._stage(base_id, fixture, config, profile)
+
+    async def _stage(
+        self,
+        base_id: str,
+        fixture: TextFixture,
+        config: Chunking,
+        profile: IndexProfile,
+    ) -> FixtureRevision:
+        passages = chunk_text(extract_text(fixture), config)
         try:
-            revision = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 self._store.stage, base_id, fixture, config, profile, passages
             )
         except sqlite3.Error:
             raise FixtureIndexingError("Fixture staging failed") from None
+
+    async def complete_staged(self, revision: FixtureRevision) -> FixtureRevision:
+        profile = embedding_profile(self._index.collection, self._embedder)
+        return await self._complete_staged(revision, profile)
+
+    async def _complete_staged(
+        self, revision: FixtureRevision, profile: IndexProfile
+    ) -> FixtureRevision:
         if revision.already_ready:
             return revision
 

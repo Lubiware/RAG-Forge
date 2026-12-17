@@ -5,7 +5,9 @@ description = "Backend package for the RAG Forge platform."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi",
+    "httpx>=0.28,<0.30",
     "langchain-core>=1.9.4,<1.10",
+    "openai==2.38.0",
     "pydantic",
     "pydantic-settings",
     "qdrant-client>=1.20.1,<1.21",
@@ -18,7 +20,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "httpx",
     "pytest",
     "ruff",
 ]

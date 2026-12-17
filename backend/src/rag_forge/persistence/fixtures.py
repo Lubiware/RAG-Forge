@@ -192,6 +192,26 @@ class FixtureStore:
     def ready_revisions(self, base_id: str, profile: IndexProfile) -> tuple[str, ...]:
         return self.ready_scope((base_id,), profile)[0].revisions
 
+    def require_staged(
+        self, revision: FixtureRevision, profile: IndexProfile
+    ) -> RevisionScope:
+        with self._sqlite.connect() as connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                """SELECT d.knowledge_base_id FROM fixture_revisions r
+                   JOIN fixture_documents d ON d.id = r.document_id
+                   WHERE r.id = ? AND d.id = ? AND r.state = 'staged'""",
+                (revision.revision_id, revision.document_id),
+            ).fetchone()
+            if (
+                row is None
+                or revision.already_ready
+                or not self._check_scope(connection, row[0], profile)
+                or self._chunks(connection, revision.revision_id) != revision.chunks
+            ):
+                raise FixtureError("Fixture does not match the staged revision")
+            return RevisionScope(row[0], (revision.revision_id,))
+
     def ready_scope(
         self, base_ids: tuple[str, ...], profile: IndexProfile
     ) -> tuple[RevisionScope, ...]:

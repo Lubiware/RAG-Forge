@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from rag_forge.persistence.sqlite import SQLiteStore
 from rag_forge.spending.models import (
     ApprovalDisclosure,
+    ApprovalTerms,
     AttemptRecord,
     AttemptState,
     Code,
@@ -55,6 +56,18 @@ class Ledger:
         except (sqlite3.Error, ValueError):
             raise Denied(Code.STORAGE) from None
 
+    def validate_grant_terms(self, terms: ApprovalTerms, now: int) -> None:
+        if not now < terms.deadline_ms <= terms.expires_ms:
+            raise Denied(Code.DEADLINE)
+        if (
+            terms.deadline_ms - now > self.policy.max_duration_ms
+            or terms.expires_ms - now > self.policy.max_duration_ms
+            or terms.max_attempts > self.policy.max_attempts
+            or terms.max_retries > self.policy.max_retries
+            or not 0 < terms.maximum_estimate <= self.policy.ceiling
+        ):
+            raise Denied(Code.LIMIT)
+
     def grant(self, disclosure: ApprovalDisclosure, acknowledged: str) -> UUID:
         approval_id = uuid4()
         terms = disclosure.terms
@@ -63,17 +76,7 @@ class Ledger:
             raise Denied(Code.APPROVAL)
         with self._write() as db:
             now = self.clock_ms()
-            if not now < terms.deadline_ms <= terms.expires_ms:
-                raise Denied(Code.DEADLINE)
-            if (
-                terms.deadline_ms - now > self.policy.max_duration_ms
-                or terms.expires_ms - now > self.policy.max_duration_ms
-                or terms.max_attempts > self.policy.max_attempts
-                or terms.max_retries > self.policy.max_retries
-                or terms.maximum_estimate <= 0
-                or terms.maximum_estimate > self.policy.ceiling
-            ):
-                raise Denied(Code.LIMIT)
+            self.validate_grant_terms(terms, now)
             db.execute(
                 "INSERT INTO spending_policy VALUES (1, ?) ON CONFLICT DO NOTHING",
                 (self.policy.model_dump_json(),),

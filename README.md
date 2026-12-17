@@ -210,9 +210,9 @@ deadline expiry before invoking the transport prevents dispatch, but a cancelled
 SQLite await can still commit in its worker. Such holds are retained, not blindly
 sent or released on restart. There is no atomic transaction spanning SQLite and
 external transport, and cancellation and deadlines are cooperative. Task 2.4
-must verify real payload/token bounds, output caps, usage
-classification and no hidden retries before adding an adapter. The first-call
-gate remains open and Task 2.5 requires separate explicit authorization.
+demonstrates payload and accounting controls with intercepted requests below.
+The first-call gate remains open and Task 2.5 requires separate explicit
+authorization.
 
 The unmerged Task 2.3 revision updates migration v3 in place. If you initialized
 a disposable database with an earlier v3 draft, use a fresh SQLite path to test
@@ -223,6 +223,126 @@ From the backend directory, run the safeguards tests with Qdrant stopped:
 ```sh
 uv --offline run --locked pytest tests/test_spending.py tests/test_request_binding.py tests/test_sqlite.py
 ```
+
+## OpenAI adapters and live accounting preparation
+
+The local API still starts without paid settings and never constructs an
+OpenAI client. Paid mode is off and the application budget is zero by default.
+The backend-only [composition service](backend/src/rag_forge/providers/openai_adapter.py)
+uses the official [OpenAI SDK 2.38.0](https://github.com/openai/openai-python/releases/tag/v2.38.0).
+Verification uses intercepted HTTP only. There is no live HTTP route,
+provider probe, fallback, or default external transport.
+
+| Model | Request and limits | Published Standard short-context price per million tokens |
+| --- | --- | --- |
+| [text-embedding-3-small](https://developers.openai.com/api/docs/models/text-embedding-3-small) | Embeddings, 1–1,536 chosen dimensions; up to 32 items locally, 8,192 input tokens per item and 300,000 aggregate at the API. The reservation uses the full per-item cap, so the default 16,384-token application limit permits at most two items per attempt. | $0.02 input |
+| [gpt-6-luna](https://developers.openai.com/api/docs/models/gpt-6-luna) | Chat Completions, system/user/assistant text and JSON-object mode; `reasoning_effort: "none"`, `service_tier: "default"`, `store: false`, `stream: false`. `max_completion_tokens` caps all output at 1–2,048 tokens. No tools, extra modalities, or explicit `n`; the API defaults to one completion. | $0.10 input; $0.50 output before premiums |
+
+Luna is the [documented replacement](https://developers.openai.com/api/docs/deprecations)
+for the retiring GPT-4o mini snapshot. Its model ID and only listed snapshot
+are both `gpt-6-luna`. The adapter still limits the encoded generation request
+to 8,192 **bytes**. The intercepted accounting scenario reserves 8,192 input
+**tokens** and cannot authorize a live dispatch. The separate live scenario
+reserves Luna's documented **922,000-token maximum input**, not its
+1,050,000-token context window. The model supports Chat Completions, and
+OpenAI's [token-counting guide](https://developers.openai.com/api/docs/guides/token-counting)
+explains that model input includes formatting such as message roles and
+boundaries. We use the full model input maximum as a conservative bound for
+the one formatted text request; this is an inference from the documentation,
+not a measured Chat Completions count or an endpoint-specific billing
+guarantee. The count endpoint uses the Responses request format; we did not
+call it or use a local count to lower the reservation. The
+[Chat Completions output cap](https://developers.openai.com/api/reference/python/resources/chat/subresources/completions/methods/create)
+`max_completion_tokens` remains explicit and includes visible and reasoning tokens.
+
+The [pricing schedule](https://developers.openai.com/api/docs/pricing) was
+reviewed December 17, 2026; this is a review date, not a provider effective
+date. The [Standard rates table](https://developers.openai.com/api/docs/pricing.md#text-tokens)
+supports using $0.50 input and $0.75 output per million
+tokens, the highest documented **global Standard** rates across short and
+long contexts and both 30-minute and 12-hour cache writes. No discount or
+extra cache lifetime is requested. The adapter applies those rates once to
+prompt and completion totals, including reasoning within output, without
+adding cache or reasoning subtotals again. Usage above the applicable
+reservation is settled if reliable, but the result is withheld. For a
+128-token output cap, the generation reservation is 461,000,000 nanodollars for
+input plus 96,000 for output, for a total of **461,096,000 nanodollars
+($0.461096)**. With one query embedding, the plan needs **930,192 input
+tokens, 128 output tokens, two attempts, and 461,259,840 nanodollars
+($0.46125984)** in cumulative approval capacity. A separately approved
+document embedding adds 163,840 nanodollars per item at the reserved
+8,192-token cap. These are reservation estimates, not expected charges,
+invoices, or provider-guaranteed billing caps. Regional processing and
+nonstandard tiers are outside this envelope. The guard fixes the global host
+and rejects routing headers; global account routing must be confirmed before live use.
+Luna pricing requires review by January 17, 2027, and embedding pricing by
+March 17, 2027, independently of any retirement. There is no automatic refresh,
+fallback, or claim that `store: false` eliminates provider retention.
+
+**Prepared authorization only.** For ingestion, stage the fixture in SQLite,
+review the exact staged chunk disclosure and explicitly acknowledge it before
+embedding and publishing. For a controlled query, prepare both the question
+and the exact LangChain messages based on known eligible passages from SQLite
+before issuing one approval. The actual RAG run rebuilds the approved payload
+and checks the selected evidence and revision scope. If retrieval produces a
+different prompt, no generation is sent; any query embedding that already ran
+is still accounted for. Each run keeps its request ID and each send has a
+distinct attempt ID. Arbitrary post-retrieval content is not preapproved and
+there is no automatic reapproval or general staged-approval UI. The preview
+checks per-operation application limits and cumulative tokens, attempts, and
+estimated cost for the prepared plan. The mode, versioned price terms and token
+bounds are part of the approved disclosure for each operation, including
+embeddings. Quoting or granting a plan does not reserve funds; the executor
+checks current budget headroom at each admission. A future smoke needs an
+isolated local SQLite ledger explicitly configured to allow 922,000 input
+tokens for one operation and the full cumulative query approval, with
+application budget headroom for any separate document indexing. The off/zero
+budget defaults and default token policy have not changed. An existing
+ledger's pinned policy is not overridden or reset.
+
+**Dispatch and accounting.** The shared paid executor reserves and commits send
+eligibility before issuing an immutable, one-use permit scoped to the
+issuing execution task. A matching copy or fabricated permit has no authority.
+The HTTP guard checks the SDK method, official endpoint, headers and canonical
+body before consuming the original permit. No permit is issued for an
+attempt revoked before final admission.
+The SDK uses only backend BYOK; inherited routing values are overridden or
+rejected, proxy inheritance and redirects are disabled, and wire logging is
+disabled. The prepared live construction path uses the official HTTPS
+endpoint, normal TLS verification, and zero SDK and HTTP transport retries.
+It requires live accounting and separate first-call operator sign-off bound
+to the request, approval, and credential configuration. The normal
+application does not issue this sign-off. Before Task 2.5, review the
+[first-call checklist](docs/SECURITY.md#11-security-acceptance-criteria),
+confirm account eligibility for the exact request and global Standard
+pricing, and obtain explicit authorization for the fixture, scope, attempts,
+time, and maximum spend. No real transport was enabled or exercised here.
+The one-second embedding, two-second generation, and eight-second query
+deadlines remain cooperative and can end an attempt before its approval
+deadline. The guard is not a sandbox against code executing in the backend.
+
+Known usage settles pinned prices even when the result is unusable or over
+the reservation. Results are withheld when settlement fails or usage is
+ambiguous, including when a live generation response does not confirm the
+Standard tier. Missing usage, transport failures, and HTTP errors (including
+authentication failures and rate limits) do not establish zero charge; they
+retain a hold. An SDK request stopped by the final guard before forwarding can
+settle as unsent. Citations still come from SQLite; successful structured
+parsing does not establish semantic grounding.
+
+From the backend directory, with no provider credentials:
+
+```sh
+uv --offline run --locked pytest tests/test_openai_adapter.py tests/test_spending.py
+# With the explicit local Qdrant service running:
+uv --offline run --locked pytest -m qdrant_integration -k intercepted_openai -s
+```
+
+Local verification passed 186 focused tests, 336 deterministic tests with
+Qdrant stopped, and all four explicit loopback Qdrant integration tests.
+The test for live transport settings replaced the network transport with a
+network-denied substitute. No real provider credentials were used and no
+external provider API requests were made. Reported AI API expenditure was $0.
 
 ## Backend checks
 
