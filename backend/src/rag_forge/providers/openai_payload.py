@@ -11,17 +11,19 @@ from rag_forge.providers.contracts import GenerationRequest, ProviderError
 from rag_forge.spending.models import Disclosure, Operation, Price, Usage, fingerprint
 
 EMBEDDING_MODEL = "text-embedding-3-small"
-GENERATION_MODEL = "gpt-4o-mini-2024-07-18"
+GENERATION_MODEL = "gpt-6-luna"
 EMBEDDING_PATH = "/v1/embeddings"
 GENERATION_PATH = "/v1/chat/completions"
 EMBEDDING_INPUT_LIMIT = 8192
 EMBEDDING_AGGREGATE_LIMIT = 300_000
 EMBEDDING_BATCH_LIMIT = 32
-GENERATION_CONTEXT = 128_000
-PRICE_SOURCE = "developers.openai.com/api/docs/models"
+GENERATION_PAYLOAD_BYTES = 8192
+# Only an intercepted accounting scenario, not a provider-enforced input cap.
+INTERCEPTED_GENERATION_INPUT = 8192
+PRICE_SOURCE = "developers.openai.com/api/docs/pricing"
 PRICE_REVIEWED = date(2026, 12, 17)
-# Also the announced shutdown of the selected generation snapshot.
-PRICE_EXPIRES = date(2027, 1, 14)
+GENERATION_PRICE_REVIEW_BY = date(2027, 1, 17)
+EMBEDDING_PRICE_REVIEW_BY = date(2027, 3, 17)
 
 
 def canonical(value: object) -> bytes:
@@ -56,21 +58,32 @@ def _prepared(
     today: date,
     categories: tuple[str, ...],
 ) -> Prepared:
-    if not PRICE_REVIEWED <= today < PRICE_EXPIRES:
+    generation = operation == Operation.GENERATION
+    review_by = GENERATION_PRICE_REVIEW_BY if generation else EMBEDDING_PRICE_REVIEW_BY
+    if not PRICE_REVIEWED <= today < review_by:
         raise ProviderError("OpenAI pricing requires review")
     if not scope or not any(item.revisions for item in scope):
         raise ProviderError("OpenAI operation requires an authoritative revision scope")
-    generation = operation == Operation.GENERATION
     price = Price(
-        version="openai-standard-2026-12-17",
+        version=(
+            "openai-luna-standard-ceiling-2026-12-17"
+            if generation
+            else "openai-embedding-standard-2026-12-17"
+        ),
         provider="openai",
         model=body["model"],
         operation=operation,
-        input_rate=150_000_000 if generation else 20_000_000,
-        output_rate=600_000_000 if generation else 0,
+        # Use the highest documented global Standard token rates across
+        # short/long context and both cache-write lifetimes, not a discount.
+        input_rate=500_000_000 if generation else 20_000_000,
+        output_rate=750_000_000 if generation else 0,
         source=PRICE_SOURCE,
         effective_on=PRICE_REVIEWED,
-        assumptions="openai_standard_uncached_text",
+        assumptions=(
+            "openai_standard_text_ceiling"
+            if generation
+            else "openai_standard_uncached_text"
+        ),
     )
     scope_payload = sorted((item.base_id, sorted(item.revisions)) for item in scope)
     encoded = canonical(body)
@@ -154,33 +167,33 @@ def prepare_generation(
     if not 1 <= len(request.messages) <= 16:
         raise ProviderError("Unsupported OpenAI message count")
     messages = []
-    payload_bytes = 0
     for message in request.messages:
         if message.role not in ("system", "user", "assistant"):
             raise ProviderError("Unsupported OpenAI message role")
-        payload_bytes += _text(message.content, 16_384)
+        _text(message.content, GENERATION_PAYLOAD_BYTES)
         messages.append({"role": message.role, "content": message.content})
-    if payload_bytes > 16_384 or not any(
+    body = {
+        "model": GENERATION_MODEL,
+        "messages": messages,
+        "max_completion_tokens": output_limit,
+        "response_format": {"type": "json_object"},
+        "reasoning_effort": "none",
+        "stream": False,
+        "store": False,
+        "service_tier": "default",
+    }
+    if len(canonical(body)) > GENERATION_PAYLOAD_BYTES or not any(
         "json" in m["content"].lower() for m in messages
     ):
         raise ProviderError("Unsupported OpenAI message envelope")
-    # Financial input bound is the whole context window, including opaque
-    # message framing. The output cap is charged separately and not subtracted.
+    # Chat Completions does not enforce the small input allowance or expose a
+    # matching exact count. The HTTP layer permits only an intercepted transport.
     return _prepared(
         Operation.GENERATION,
         GENERATION_PATH,
-        {
-            "model": GENERATION_MODEL,
-            "messages": messages,
-            "max_completion_tokens": output_limit,
-            "response_format": {"type": "json_object"},
-            "stream": False,
-            "store": False,
-            "n": 1,
-            "service_tier": "default",
-        },
+        body,
         scope,
-        Usage(input_tokens=GENERATION_CONTEXT, output_tokens=output_limit),
+        Usage(input_tokens=INTERCEPTED_GENERATION_INPUT, output_tokens=output_limit),
         1,
         today,
         ("question", "selected_evidence", "effective_instructions"),

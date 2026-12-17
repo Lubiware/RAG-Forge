@@ -20,12 +20,13 @@ from rag_forge.providers.openai_payload import (
     canonical,
     payload_fingerprint,
 )
-from rag_forge.spending.execution import DispatchPermit, ProviderReply
+from rag_forge.spending.execution import DispatchPermit, ProviderReply, claim_dispatch
 from rag_forge.spending.models import Code, Denied, Report, ReportKind, Usage
 from rag_forge.structured_json import load_json
 
 _BASE = "https://api.openai.com"
 _MAX_RESPONSE = 4 * 1024 * 1024
+ATTEMPT_EXTENSION = "rag_forge_admitted_attempt"
 _HEADERS = frozenset(
     {
         "accept",
@@ -83,6 +84,7 @@ class _OneShot(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if (
             self.dispatched
+            or not isinstance(self._inner, httpx.MockTransport)
             or self._prepared.path not in (EMBEDDING_PATH, GENERATION_PATH)
             or str(request.url) != _BASE + self._prepared.path
             or request.method != "POST"
@@ -98,17 +100,22 @@ class _OneShot(httpx.AsyncBaseTransport):
             if (
                 canonical(body) != self._prepared.body
                 or payload_fingerprint(self._prepared.path, body)
-                != self._permit.disclosure.payload_fingerprint
+                != self._prepared.disclosure.payload_fingerprint
             ):
                 raise ValueError
         except (ValueError, RecursionError, httpx.RequestNotRead):
             raise httpx.RequestError("OpenAI payload rejected") from None
-        if asyncio.get_running_loop().time() >= self._permit.deadline:
-            raise httpx.TimeoutException("OpenAI dispatch deadline reached")
         caller = asyncio.current_task()
         if caller is not None and caller.cancelling():
             raise asyncio.CancelledError
-        self._permit.claim()
+        try:
+            context = claim_dispatch(self._permit, self._prepared.disclosure)
+        except TimeoutError:
+            raise httpx.TimeoutException("OpenAI dispatch deadline reached") from None
+        except Denied:
+            raise httpx.RequestError("OpenAI dispatch admission rejected") from None
+        # Local attribution for the trusted transport, not a request header.
+        request.extensions[ATTEMPT_EXTENSION] = context
         self.dispatched = True
         return await self._inner.handle_async_request(request)
 
@@ -134,7 +141,12 @@ def _usage(data: dict, generation: bool) -> Usage:
             continue
         if not isinstance(details, dict):
             raise ValueError
-        for count in details.values():
+        counts = {
+            key: count
+            for key, count in details.items()
+            if key != "cache_write_tokens_details"
+        }
+        for count in counts.values():
             if count is not None and (
                 type(count) is not int or not 0 <= count <= subtotal
             ):
@@ -142,6 +154,24 @@ def _usage(data: dict, generation: bool) -> Usage:
         if any(
             details.get(k) not in (None, 0) for k in ("audio_tokens", "image_tokens")
         ):
+            raise ValueError
+        if field == "prompt_tokens_details":
+            cached = details.get("cached_tokens") or 0
+            writes = details.get("cache_write_tokens") or 0
+            lifetimes = details.get("cache_write_tokens_details")
+            if cached + writes > prompt:
+                raise ValueError
+            if lifetimes is not None and (
+                not isinstance(lifetimes, dict)
+                or set(lifetimes) != {"ttl_30m_tokens", "ttl_12h_tokens"}
+                or any(
+                    type(count) is not int or not 0 <= count <= writes
+                    for count in lifetimes.values()
+                )
+                or sum(lifetimes.values()) != writes
+            ):
+                raise ValueError
+        elif "cache_write_tokens_details" in details:
             raise ValueError
     return normalized
 
@@ -230,7 +260,7 @@ async def _dispatch(
     prepared: Prepared,
     credential: SecretStr,
     permit: DispatchPermit,
-    transport_factory: Callable[[], httpx.AsyncBaseTransport],
+    transport_factory: Callable[[], httpx.MockTransport],
 ) -> ProviderReply[Value]:
     reply: ProviderReply[Value] | None = None
     guard: _OneShot | None = None

@@ -140,7 +140,7 @@ class OpenAIIntegration:
         *,
         dimensions: int,
         output_limit: int,
-        transport_factory: Callable[[], httpx.AsyncBaseTransport],
+        transport_factory: Callable[[], httpx.MockTransport],
     ) -> None:
         if type(dimensions) is not int or not 1 <= dimensions <= 1536:
             raise ProviderError("Unsupported OpenAI dimensions")
@@ -233,13 +233,13 @@ class OpenAIIntegration:
 
     def preview(self, plan: DocumentPlan | QueryPlan) -> ApprovalDisclosure:
         return self._executor.preview_prepared(
-            plan.terms, tuple(p.disclosure for p in self._prepare(plan))
+            plan.terms, tuple((p.disclosure, p.price) for p in self._prepare(plan))
         )
 
     def approve(self, plan: DocumentPlan | QueryPlan, *, acknowledged: str) -> UUID:
         return self._executor.approve_prepared(
             plan.terms,
-            tuple(p.disclosure for p in self._prepare(plan)),
+            tuple((p.disclosure, p.price) for p in self._prepare(plan)),
             acknowledged=acknowledged,
         )
 

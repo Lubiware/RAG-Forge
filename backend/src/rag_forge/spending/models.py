@@ -60,9 +60,11 @@ class Price(Contract):
     item_fee: Money = 0
     source: SafeID
     effective_on: date
-    assumptions: Literal["synthetic_fixture", "openai_standard_uncached_text"] = (
-        "synthetic_fixture"
-    )
+    assumptions: Literal[
+        "synthetic_fixture",
+        "openai_standard_uncached_text",
+        "openai_standard_text_ceiling",
+    ] = "synthetic_fixture"
 
     @model_validator(mode="after")
     def validate_rates(self) -> Self:

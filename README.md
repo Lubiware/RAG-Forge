@@ -230,28 +230,42 @@ The local API still starts without paid settings and never constructs an
 OpenAI client. Paid mode is off and the application budget is zero by default.
 The backend-only [composition service](backend/src/rag_forge/providers/openai_adapter.py)
 uses the official [OpenAI SDK 2.38.0](https://github.com/openai/openai-python/releases/tag/v2.38.0)
-and requires an explicit HTTP transport factory. The Task 2.4 harness supplies
-an in-process interceptor; there is no live HTTP route, provider probe, fallback,
-or default external transport.
+and accepts only an in-process HTTP mock transport. There is no live HTTP
+route, provider probe, fallback, or default external transport.
 
-| Model | Request and enforceable bounds | Standard text price per million tokens |
+| Model | Request and limits | Published Standard short-context price per million tokens |
 | --- | --- | --- |
-| [text-embedding-3-small](https://developers.openai.com/api/docs/models/text-embedding-3-small) | Embeddings, 1–1,536 selected dimensions; up to 32 items locally, 8,192 input tokens per item and 300,000 aggregate at the API. Each text is validated locally and a full 8,192-token allowance is reserved per item. | $0.02 input |
-| [gpt-4o-mini-2024-07-18](https://developers.openai.com/api/docs/models/gpt-4o-mini) | Chat Completions preserves the existing message roles and JSON-object response. The 128,000-token context is the conservative input estimate, including framing; `max_completion_tokens` caps all output at a configured 1–2,048 tokens. One text completion; no tools, streaming, or optional storage. | $0.15 input; $0.60 output |
+| [text-embedding-3-small](https://developers.openai.com/api/docs/models/text-embedding-3-small) | Embeddings, 1–1,536 chosen dimensions; up to 32 items locally, 8,192 input tokens per item and 300,000 aggregate at the API. The reservation uses the full per-item cap, so the default 16,384-token application limit permits at most two items per attempt. | $0.02 input |
+| [gpt-6-luna](https://developers.openai.com/api/docs/models/gpt-6-luna) | Chat Completions, system/user/assistant text and JSON-object mode; `reasoning_effort: "none"`, `service_tier: "default"`, `store: false`, `stream: false`. `max_completion_tokens` caps all output at 1–2,048 tokens. No tools, extra modalities, or explicit `n`; the API defaults to one completion. | $0.10 input; $0.50 output before premiums |
 
-The generation estimate intentionally reserves the entire context, not an
-approximate tokenizer count or a guessed message-framing overhead. Local UTF-8
-payload limits are size checks, not token pricing; the embedding route uses
-the documented model limit, and generation prices its output cap separately.
-No tokenizer or tokenizer download is needed. The ledger enforces these
-bounds against the explicitly configured application and approval limits.
-The catalog `openai-standard-2026-12-17` uses prices reviewed on that date
-(not a provider-specified effective date), integer USD nanodollars,
-upward rounding, Standard processing and no caching discounts or speculative
-credits. It fails closed on January 14, 2027, the [announced shutdown date](https://developers.openai.com/api/docs/deprecations#upcoming-deprecations)
-of the selected snapshot. Recheck models, pricing and account eligibility
-before Task 2.5; there is no automatic refresh or substitution. Disabling
-`store` does not eliminate all provider-side retention.
+Luna is the [documented replacement](https://developers.openai.com/api/docs/deprecations)
+for the retiring GPT-4o mini snapshot. Its model ID and only listed snapshot
+are both `gpt-6-luna`. The adapter limits the encoded request to 8,192
+**bytes** and the intercepted ledger scenario to 8,192 input **tokens**.
+The latter is not a proven provider input ceiling. Luna's context is
+1,050,000 tokens with a documented 922,000-token input maximum; neither is a
+small workload bound. The public [token-counting API](https://developers.openai.com/api/docs/guides/token-counting)
+counts Responses requests, not the exact Chat Completions framing. The public
+[tiktoken model map](https://github.com/openai/tiktoken/blob/main/tiktoken/model.py)
+does not establish an offline Luna tokenizer or framing guarantee. No
+heuristic count, tokenizer download, or live request is used. Live dispatch
+stays blocked pending a verified input bound suitable for the actual request.
+
+The [pricing schedule](https://developers.openai.com/api/docs/pricing) was
+reviewed December 17, 2026; this is a review date, not a provider effective
+date. The pinned Luna estimate uses $0.50 input and $0.75 output per million
+tokens, the highest documented **global Standard** rates across short and
+long contexts and both 30-minute and 12-hour cache writes. No discount or
+extra cache lifetime is requested. The adapter applies those rates once to
+prompt and completion totals, including reasoning within output, without
+adding cache or reasoning subtotals again. Usage above the intercepted
+allowance is settled if reliable, but the result is withheld. The result is
+an upper-rate estimate, not an invoice. Regional processing and nonstandard
+tiers are outside this envelope: the guard fixes the global host and no
+routing headers; global account routing must be confirmed before live use.
+Luna pricing requires review by January 17, 2027, and embedding pricing by
+March 17, independently of any retirement. There is no automatic refresh,
+fallback, or claim that `store: false` eliminates provider retention.
 
 **Prepared authorization only.** For ingestion, stage the fixture in SQLite,
 review the exact staged chunk disclosure and explicitly acknowledge it before
@@ -262,15 +276,21 @@ and checks the selected evidence and revision scope. If retrieval produces a
 different prompt, no generation is sent; any query embedding that already ran
 is still accounted for. Each run keeps its request ID and each send has a
 distinct attempt ID. Arbitrary post-retrieval content is not preapproved and
-there is no automatic reapproval or general staged-approval UI.
+there is no automatic reapproval or general staged-approval UI. The preview
+checks per-operation application limits and cumulative tokens, attempts, and
+estimated cost for the prepared plan. Quoting or granting a plan does not
+reserve funds; the executor checks live budget headroom at admission.
 
 **Dispatch and accounting.** The shared paid executor reserves and commits send
-eligibility before producing a one-use permit. The HTTP guard compares the SDK
-method, official endpoint, headers and canonical encoded body with that permit.
+eligibility before issuing an immutable, one-use permit scoped to the
+issuing execution task. A matching copy or fabricated permit has no authority.
+The HTTP guard checks the SDK method, official endpoint, headers and canonical
+body before consuming the original permit. No permit is issued for an
+attempt revoked before final admission.
 The SDK uses only backend BYOK; inherited routing values are overridden or
 rejected, proxy inheritance and redirects are disabled, SDK retries are zero,
-and wire logging is disabled. The injected transport is trusted process code;
-a future live transport must itself disable retries and proxy inheritance. The
+and wire logging is disabled. Only a mock transport can receive a dispatch;
+a future live transport must independently disable retries and proxy inheritance. The
 one-second embedding, two-second generation, and eight-second query deadlines
 remain in place and can end an attempt before its approval deadline. The
 dispatch guard is not a sandbox against code executing in the backend process.

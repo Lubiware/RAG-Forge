@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from copy import copy
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,15 +22,25 @@ from rag_forge.persistence.fixtures import FixtureStore
 from rag_forge.persistence.sqlite import SQLiteStore
 from rag_forge.providers.contracts import ProviderError
 from rag_forge.providers.openai_adapter import OpenAIIntegration, QueryPlan
-from rag_forge.providers.openai_payload import EMBEDDING_MODEL, GENERATION_MODEL
+from rag_forge.providers.openai_payload import (
+    EMBEDDING_MODEL,
+    EMBEDDING_PRICE_REVIEW_BY,
+    GENERATION_MODEL,
+)
+from rag_forge.providers.openai_transport import ATTEMPT_EXTENSION
 from rag_forge.query_models import QueryRequest
 from rag_forge.retrieval import RankedPassage
 from rag_forge.spending.credentials import PaidConfiguration
-from rag_forge.spending.execution import AttemptContext, DispatchPermit
+from rag_forge.spending.execution import AttemptContext, DispatchPermit, ProviderReply
 from rag_forge.spending.ledger import Ledger
 from rag_forge.spending.models import (
     ApprovalTerms,
+    AttemptState,
+    Code,
+    Denied,
     Policy,
+    Report,
+    ReportKind,
     Usage,
     fingerprint,
 )
@@ -74,7 +86,14 @@ def completion(content: str) -> dict:
             "prompt_tokens": 10,
             "completion_tokens": 2,
             "total_tokens": 12,
-            "prompt_tokens_details": {"cached_tokens": 4},
+            "prompt_tokens_details": {
+                "cached_tokens": 4,
+                "cache_write_tokens": 3,
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 1,
+                    "ttl_12h_tokens": 2,
+                },
+            },
             "completion_tokens_details": {"reasoning_tokens": 1},
         },
         "service_tier": "default",
@@ -82,7 +101,14 @@ def completion(content: str) -> dict:
 
 
 class Harness:
-    def __init__(self, path: Path, index: FixtureIndex, *, ceiling: int = 100_000_000):
+    def __init__(
+        self,
+        path: Path,
+        index: FixtureIndex,
+        *,
+        ceiling: int = 100_000_000,
+        policy: Policy | None = None,
+    ):
         self.sqlite = SQLiteStore(path)
         self.sqlite.initialize()
         self.store = FixtureStore(self.sqlite)
@@ -90,10 +116,7 @@ class Harness:
         self.now = NOW
         self.ledger = Ledger(
             self.sqlite,
-            Policy(
-                ceiling=ceiling,
-                max_input_tokens=128_000,
-            ),
+            policy if policy is not None else Policy(ceiling=ceiling),
             lambda: self.now,
         )
         self.config = PaidConfiguration(enabled=True, credential=SecretStr(KEY))
@@ -122,7 +145,7 @@ class Harness:
             transport_factory=self.transport,
         )
 
-    def transport(self) -> httpx.AsyncBaseTransport:
+    def transport(self) -> httpx.MockTransport:
         harness = self
 
         class Intercept(httpx.MockTransport):
@@ -139,19 +162,19 @@ class Harness:
             "https://api.openai.com/v1/embeddings",
             "https://api.openai.com/v1/chat/completions",
         )
-        with self.sqlite.connect() as db:
-            assert (
-                db.execute(
-                    "SELECT COUNT(*) FROM paid_attempts WHERE state = 'in_flight' AND reservation > 0"
-                ).fetchone()[0]
-                >= 1
-            )
+        context = request.extensions[ATTEMPT_EXTENSION]
+        assert isinstance(context, AttemptContext)
+        record = self.ledger.inspect(context.attempt_id)
+        assert record.request_id == context.request_id
+        assert record.approval_id == context.approval_id
+        assert record.state == AttemptState.IN_FLIGHT and record.hold > 0
+        assert "rag_forge_admitted_attempt" not in request.headers
         return self.reply(request)
 
     def terms(self, *, attempts: int = 1, estimate: int = 25_000_000) -> ApprovalTerms:
         return ApprovalTerms(
             request_id=uuid4(),
-            max_usage=Usage(input_tokens=150_000, output_tokens=2048),
+            max_usage=Usage(input_tokens=16_384, output_tokens=2048),
             max_attempts=attempts,
             maximum_estimate=estimate,
             expires_ms=self.now + 10_000,
@@ -287,6 +310,9 @@ async def test_bad_embedding_reconciles_without_publication(
         "malformed",
         "missing_usage",
         "bad_usage",
+        "bad_cache",
+        "nonstandard_tier",
+        "long_overrun",
     ],
 )
 async def test_shared_query_uses_exact_prepared_messages_and_settles(
@@ -318,6 +344,12 @@ async def test_shared_query_uses_exact_prepared_messages_and_settles(
         del reply["usage"]
     elif case == "bad_usage":
         reply["usage"]["total_tokens"] = 20
+    elif case == "bad_cache":
+        reply["usage"]["prompt_tokens_details"]["cache_write_tokens"] = 8
+    elif case == "nonstandard_tier":
+        reply["service_tier"] = "priority"
+    elif case == "long_overrun":
+        reply["usage"].update(prompt_tokens=272_001, total_tokens=272_003)
     demo.reply = lambda req: httpx.Response(
         200, json=reply if req.url.path.endswith("completions") else embedding([1, 0])
     )
@@ -336,17 +368,22 @@ async def test_shared_query_uses_exact_prepared_messages_and_settles(
         "response_format": {"type": "json_object"},
         "stream": False,
         "store": False,
-        "n": 1,
+        "reasoning_effort": "none",
         "service_tier": "default",
     }
     assert "hours.txt" not in demo.calls[-1].content.decode()
     summary = demo.ledger.summary()
-    if case in ("missing_usage", "bad_usage"):
+    if case in ("missing_usage", "bad_usage", "bad_cache", "nonstandard_tier"):
         assert (
-            summary.outstanding_holds == 19_276_800 and summary.settled_estimate == 200
+            summary.outstanding_holds == 4_192_000 and summary.settled_estimate == 200
         )
+    elif case == "long_overrun":
+        assert (
+            summary.outstanding_holds == 0 and summary.settled_estimate == 136_002_200
+        )
+        assert summary.overrun
     else:
-        assert summary.outstanding_holds == 0 and summary.settled_estimate == 2900
+        assert summary.outstanding_holds == 0 and summary.settled_estimate == 6700
     if case == "answer":
         assert (
             result.outcome == "completed"
@@ -446,8 +483,6 @@ async def test_denial_never_dispatches_or_reserves(
         demo = Harness(tmp_path / "low.sqlite", demo.index, ceiling=200_000)
     plan = await demo.stage()
     if denial == "budget":
-        from dataclasses import replace
-
         plan = replace(
             plan, terms=plan.terms.model_copy(update={"maximum_estimate": 190_000})
         )
@@ -519,7 +554,12 @@ async def test_capability_and_bound_failures_are_pre_dispatch(
             chunking=Chunking(size=4, overlap=0),
         )
         if limit == "price":
-            demo.now = int(datetime(2027, 1, 14, tzinfo=UTC).timestamp() * 1000)
+            demo.now = int(
+                datetime.combine(
+                    EMBEDDING_PRICE_REVIEW_BY, datetime.min.time(), UTC
+                ).timestamp()
+                * 1000
+            )
         if limit == "scope":
             demo.store.fail(plan.revision)
         with pytest.raises(ValueError if limit == "scope" else ProviderError):
@@ -527,7 +567,7 @@ async def test_capability_and_bound_failures_are_pre_dispatch(
     assert not demo.calls
 
 
-async def test_changed_generation_options_and_evidence_do_not_dispatch(
+async def test_changed_generation_options_do_not_dispatch(
     demo: Harness,
 ) -> None:
     document = await demo.stage()
@@ -547,8 +587,6 @@ async def test_successful_response_is_withheld_if_accounting_fails(
     demo: Harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from rag_forge.spending.models import Code, Denied
-
     def fail(*args, **kwargs):
         raise Denied(Code.STORAGE)
 
@@ -563,21 +601,21 @@ async def test_successful_response_is_withheld_if_accounting_fails(
 
 async def test_one_shot_guard_rejects_modified_or_replayed_dispatch(
     demo: Harness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from rag_forge.providers.openai_transport import _OneShot
 
     plan = await demo.stage()
     prepared = demo.provider._document(plan.revision)
-    capture = AsyncMock(return_value=httpx.Response(200))
+    context = AttemptContext(plan.terms.request_id, demo.approve(plan), uuid4())
+    capture = AsyncMock(side_effect=demo.handle)
     inner = httpx.MockTransport(capture)
-    permit = DispatchPermit(
-        AttemptContext(uuid4(), uuid4(), uuid4()),
-        prepared.disclosure,
-        asyncio.get_running_loop().time() + 2,
-    )
-    guard = _OneShot(inner, prepared, KEY, permit)
+    expected = "https://api.openai.com/v1/embeddings"
+    loop = asyncio.get_running_loop()
 
-    def request(url: str, content: bytes, method: str = "POST") -> httpx.Request:
+    def request(
+        url: str = expected, content: bytes = prepared.body, method: str = "POST"
+    ) -> httpx.Request:
         return httpx.Request(
             method,
             url,
@@ -588,21 +626,84 @@ async def test_one_shot_guard_rejects_modified_or_replayed_dispatch(
             },
         )
 
-    expected = "https://api.openai.com/v1/embeddings"
-    for unexpected in (
-        request("https://wrong.invalid/v1/embeddings", prepared.body),
-        request("https://api.openai.com/v1/models", prepared.body),
-        request(expected, prepared.body, "GET"),
-        request(expected, prepared.body.replace(b'"dimensions":2', b'"dimensions":3')),
-    ):
-        with pytest.raises(httpx.RequestError):
-            await guard.handle_async_request(unexpected)
-    assert capture.await_count == 0
-    await guard.handle_async_request(request(expected, prepared.body))
+    async def forward(permit: DispatchPermit) -> httpx.Response:
+        # A fresh guard must not let the same permit authorize a second send.
+        return await _OneShot(inner, prepared, KEY, permit).handle_async_request(
+            request()
+        )
+
+    fabricated = DispatchPermit(context, prepared.disclosure, loop.time() + 2)
     with pytest.raises(httpx.RequestError):
-        await guard.handle_async_request(request(expected, prepared.body))
+        await forward(fabricated)
+
+    issued: list[DispatchPermit] = []
+
+    async def invoke(
+        credential: SecretStr, permit: DispatchPermit
+    ) -> ProviderReply[None]:
+        assert credential.get_secret_value() == KEY
+        assert permit.context == context
+        issued.append(permit)
+        with pytest.raises(FrozenInstanceError):
+            setattr(permit, "deadline", loop.time() + 10)
+        for forged in (
+            copy(permit),
+            replace(permit, deadline=permit.deadline + 1),
+            fabricated,
+        ):
+            with pytest.raises(httpx.RequestError):
+                await forward(forged)
+        with pytest.raises(httpx.RequestError):
+            await asyncio.create_task(forward(permit))
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "time", lambda: permit.deadline)
+            with pytest.raises(httpx.TimeoutException):
+                await forward(permit)
+
+        guard = _OneShot(inner, prepared, KEY, permit)
+        for unexpected in (
+            request("https://wrong.invalid/v1/embeddings"),
+            request("https://api.openai.com/v1/models"),
+            request(method="GET"),
+            request(
+                content=prepared.body.replace(b'"dimensions":2', b'"dimensions":3')
+            ),
+        ):
+            with pytest.raises(httpx.RequestError):
+                await guard.handle_async_request(unexpected)
+        from rag_forge.providers.openai_payload import prepare_embeddings
+
+        changed = prepare_embeddings(
+            (PASSAGE,),
+            3,
+            (demo.store.require_staged(plan.revision, demo.provider._profile),),
+            query=False,
+            today=demo.provider._today(),
+        )
+        with pytest.raises(httpx.RequestError):
+            await _OneShot(inner, changed, KEY, permit).handle_async_request(
+                request(content=changed.body)
+            )
+
+        assert capture.await_count == 0
+        await forward(permit)
+        with pytest.raises(httpx.RequestError):
+            await forward(permit)
+        return ProviderReply(
+            Report(
+                kind=ReportKind.SUCCESS, usage=Usage(input_tokens=5, output_tokens=0)
+            )
+        )
+
+    outcome, _ = await demo.provider._executor.execute_prepared(
+        context, prepared.disclosure, prepared.price, invoke
+    )
+    assert outcome.state == AttemptState.SETTLED
     assert capture.await_count == 1
-    await guard.aclose()
+    assert demo.calls[0].extensions[ATTEMPT_EXTENSION] == context
+    with pytest.raises(httpx.RequestError):
+        await forward(issued[0])
+    await inner.aclose()
 
 
 @pytest.mark.qdrant_integration
@@ -668,7 +769,7 @@ async def test_intercepted_openai_fixture_rag_with_real_qdrant(tmp_path: Path) -
                 assert accounting == [
                     (163840, 100, "settled"),
                     (163840, 100, "settled"),
-                    (19276800, 2700, "settled"),
+                    (4192000, 6500, "settled"),
                 ]
                 print(
                     "Intercepted OpenAI RAG: 3 SDK dispatches; cited Nine. at cosine 0.6;",
@@ -685,8 +786,6 @@ async def test_real_sdk_cancellation_retains_hold_or_settles_known_usage(
     demo: Harness,
     where: str,
 ) -> None:
-    from rag_forge.spending.models import AttemptState
-
     entered, cleaned = asyncio.Event(), asyncio.Event()
 
     async def pause() -> None:
@@ -760,3 +859,187 @@ async def test_concurrent_runs_keep_their_approved_contexts(demo: Harness) -> No
     for approval in approvals:
         assert demo.ledger.summary(approval).settled_estimate == 100
     assert demo.ledger.summary().outstanding_holds == 0
+
+
+async def test_different_eligible_evidence_stops_generation_after_charged_query(
+    demo: Harness,
+) -> None:
+    first = await demo.stage()
+    expected = await demo.provider.publish_document(first, demo.approve(first))
+    second = await demo.stage(passage="A different eligible fixture.")
+    selected = await demo.provider.publish_document(second, demo.approve(second))
+    plan = demo.query_plan(expected)
+    approval = demo.approve(plan)
+    demo.index.rank.return_value = (RankedPoint(selected.chunks[0].ref, 1),)
+
+    result = await demo.provider.query(plan, approval)
+
+    assert result.outcome == "failed" and not result.citations
+    assert [call.url.path for call in demo.calls] == ["/v1/embeddings"] * 3
+    query_attempt = demo.calls[-1].extensions[ATTEMPT_EXTENSION]
+    assert (
+        query_attempt.approval_id == approval
+        and query_attempt.request_id == plan.terms.request_id
+    )
+    assert demo.ledger.summary(approval).settled_estimate == 100
+    assert demo.ledger.summary(approval).outstanding_holds == 0
+    with demo.sqlite.connect() as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM paid_attempts WHERE approval_id = ?", (str(approval),)
+        ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["batch", "input", "output", "attempts", "total_input", "total_cost", "price"],
+)
+async def test_impossible_prepared_plan_is_not_previewed_or_granted(
+    tmp_path: Path,
+    demo: Harness,
+    limit: str,
+) -> None:
+    policy = Policy(
+        ceiling=100_000_000,
+        **{
+            "batch": {"max_batch_size": 1},
+            "input": {"max_input_tokens": 8191},
+            "output": {"max_output_tokens": 127},
+        }.get(limit, {}),
+    )
+    demo = Harness(tmp_path / "limits.sqlite", demo.index, policy=policy)
+    plan = await demo.stage(
+        passage="abcdefgh" if limit == "batch" else PASSAGE,
+        chunking=Chunking(size=4, overlap=0) if limit == "batch" else Chunking(),
+    )
+
+    if limit not in ("batch", "input", "price"):
+        # Seed an authoritative ready revision without an AI request for this
+        # approval-only test; the rank step is not involved.
+        demo.store.publish(plan.revision)
+        plan = demo.query_plan(plan.revision)
+        updates = {
+            "attempts": {"max_attempts": 1},
+            "total_input": {
+                "max_usage": Usage(input_tokens=16_383, output_tokens=2048)
+            },
+            "total_cost": {"maximum_estimate": 4_355_839},
+        }.get(limit, {})
+        plan = replace(plan, terms=plan.terms.model_copy(update=updates))
+
+    if limit == "price":
+        prepared = demo.provider._document(plan.revision)
+        wrong_price = prepared.price.model_copy(update={"input_rate": 20_000_001})
+        monkeypatch_prepare = replace(prepared, price=wrong_price)
+        with pytest.raises(Denied, match=Code.PRICING.value):
+            demo.provider._executor.preview_prepared(
+                plan.terms,
+                ((monkeypatch_prepare.disclosure, monkeypatch_prepare.price),),
+            )
+        with pytest.raises(Denied, match=Code.PRICING.value):
+            demo.provider._executor.approve_prepared(
+                plan.terms,
+                ((prepared.disclosure, wrong_price),),
+                acknowledged="not-a-grant",
+            )
+    else:
+        with pytest.raises(Denied, match=Code.LIMIT.value):
+            demo.provider.preview(plan)
+        with pytest.raises(Denied, match=Code.LIMIT.value):
+            demo.provider.approve(plan, acknowledged="not-a-grant")
+
+    assert not demo.calls
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM paid_approvals").fetchone() == (0,)
+
+
+async def test_prepared_plan_accepts_exact_positive_budget_without_reserving_at_preview(
+    tmp_path: Path,
+    demo: Harness,
+) -> None:
+    demo = Harness(tmp_path / "exact.sqlite", demo.index, ceiling=163_840)
+    plan = await demo.stage()
+    plan = replace(
+        plan, terms=plan.terms.model_copy(update={"maximum_estimate": 163_840})
+    )
+    approval = demo.approve(plan)
+    assert not demo.calls and demo.ledger.summary().outstanding_holds == 0
+    await demo.provider.publish_document(plan, approval)
+    assert (
+        len(demo.calls) == 1 and demo.ledger.summary(approval).settled_estimate == 100
+    )
+
+
+async def test_luna_envelope_is_intercept_only_and_has_separate_price_review(
+    demo: Harness,
+) -> None:
+    from rag_forge.providers.contracts import GenerationRequest, Message
+    from rag_forge.providers.openai_payload import (
+        GENERATION_PAYLOAD_BYTES,
+        GENERATION_PRICE_REVIEW_BY,
+        prepare_generation,
+    )
+
+    first = await demo.stage()
+    demo.store.publish(first.revision)
+    plan = demo.query_plan(first.revision)
+    # The old generation retirement date does not expire the embedding catalog.
+    demo.now = int(
+        datetime.combine(
+            GENERATION_PRICE_REVIEW_BY, datetime.min.time(), UTC
+        ).timestamp()
+        * 1000
+    )
+    assert (
+        demo.provider._query_embedding((demo.base,), QUESTION).price.model
+        == EMBEDDING_MODEL
+    )
+    with pytest.raises(ProviderError, match="pricing"):
+        demo.provider.preview(plan)
+    demo.now = NOW
+    scope = demo.provider._scope((demo.base,))
+    too_long = GenerationRequest(
+        (
+            Message("system", "JSON"),
+            Message("user", "é" * (GENERATION_PAYLOAD_BYTES // 2)),
+        )
+    )
+    with pytest.raises(ProviderError, match="message envelope"):
+        prepare_generation(too_long, 128, scope, demo.provider._today())
+    assert not demo.calls
+
+
+async def test_non_intercepted_transport_fails_closed(demo: Harness) -> None:
+    class NetworkLike(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            pytest.fail("A non-intercepted transport must never be invoked")
+
+        async def aclose(self) -> None:
+            demo.closed += 1
+
+    demo.provider._transport_factory = NetworkLike
+    document = await demo.stage()
+    with pytest.raises(FixtureIndexingError):
+        await demo.provider.publish_document(document, demo.approve(document))
+    assert not demo.calls and demo.closed == 1
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT state FROM paid_attempts").fetchall() == [("unsent",)]
+
+
+async def test_revoked_before_final_admission_cannot_reach_sdk(
+    demo: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = await demo.stage()
+    approval = demo.approve(plan)
+    begin_submission = demo.ledger.begin_submission
+
+    def revoke_before_commit(attempt_id: UUID) -> None:
+        demo.ledger.close_approval(approval, "revoked")
+        begin_submission(attempt_id)
+
+    monkeypatch.setattr(demo.ledger, "begin_submission", revoke_before_commit)
+    with pytest.raises(FixtureIndexingError):
+        await demo.provider.publish_document(plan, approval)
+    assert not demo.calls and demo.closed == 0
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT state FROM paid_attempts").fetchall() == [("unsent",)]
