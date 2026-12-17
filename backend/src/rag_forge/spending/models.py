@@ -60,7 +60,9 @@ class Price(Contract):
     item_fee: Money = 0
     source: SafeID
     effective_on: date
-    assumptions: Literal["synthetic_fixture"] = "synthetic_fixture"
+    assumptions: Literal["synthetic_fixture", "openai_standard_uncached_text"] = (
+        "synthetic_fixture"
+    )
 
     @model_validator(mode="after")
     def validate_rates(self) -> Self:
@@ -69,7 +71,7 @@ class Price(Contract):
         if not any(
             (self.input_rate, self.output_rate, self.attempt_fee, self.item_fee)
         ):
-            raise ValueError("Synthetic pricing requires a positive rate or fee")
+            raise ValueError("Pricing requires a positive rate or fee")
         # Even a valid report above the original reservation must be settleable.
         self.estimate(Usage(input_tokens=MAX_TOKENS, output_tokens=MAX_TOKENS), 128)
         return self

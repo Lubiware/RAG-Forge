@@ -86,9 +86,9 @@ def evidence_json(evidence: tuple[RankedPassage, ...]) -> str:
     )
 
 
-async def generate_draft(
-    provider: GenerationProvider, question: str, evidence: tuple[RankedPassage, ...]
-) -> CompletedDraft | AbstainedDraft:
+def format_request(
+    question: str, evidence: tuple[RankedPassage, ...]
+) -> GenerationRequest:
     # Direct formatting does not dispatch LangChain runnable callbacks or tracing.
     system, user = _PROMPT.format_messages(
         question=json.dumps(question), evidence=evidence_json(evidence)
@@ -97,9 +97,15 @@ async def generate_draft(
         raise RuntimeError("Unexpected prompt roles")
     if not isinstance(system.content, str) or not isinstance(user.content, str):
         raise RuntimeError("Unexpected prompt content")
-    request = GenerationRequest(
+    return GenerationRequest(
         (Message("system", system.content), Message("user", user.content))
     )
+
+
+async def generate_draft(
+    provider: GenerationProvider, question: str, evidence: tuple[RankedPassage, ...]
+) -> CompletedDraft | AbstainedDraft:
+    request = format_request(question, evidence)
     async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS) as deadline:
         response = await provider.generate(request)
     if deadline.expired():

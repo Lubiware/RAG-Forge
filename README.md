@@ -210,9 +210,9 @@ deadline expiry before invoking the transport prevents dispatch, but a cancelled
 SQLite await can still commit in its worker. Such holds are retained, not blindly
 sent or released on restart. There is no atomic transaction spanning SQLite and
 external transport, and cancellation and deadlines are cooperative. Task 2.4
-must verify real payload/token bounds, output caps, usage
-classification and no hidden retries before adding an adapter. The first-call
-gate remains open and Task 2.5 requires separate explicit authorization.
+demonstrates payload and accounting controls with intercepted requests below.
+The first-call gate remains open and Task 2.5 requires separate explicit
+authorization.
 
 The unmerged Task 2.3 revision updates migration v3 in place. If you initialized
 a disposable database with an earlier v3 draft, use a fresh SQLite path to test
@@ -222,6 +222,73 @@ From the backend directory, run the safeguards tests with Qdrant stopped:
 
 ```sh
 uv --offline run --locked pytest tests/test_spending.py tests/test_request_binding.py tests/test_sqlite.py
+```
+
+## OpenAI adapters (intercepted verification only)
+
+The local API still starts without paid settings and never constructs an
+OpenAI client. Paid mode is off and the application budget is zero by default.
+The backend-only [composition service](backend/src/rag_forge/providers/openai_adapter.py)
+uses the official [OpenAI SDK 2.38.0](https://github.com/openai/openai-python/releases/tag/v2.38.0)
+and requires an explicit HTTP transport factory. The Task 2.4 harness supplies
+an in-process interceptor; there is no live HTTP route, provider probe, fallback,
+or default external transport.
+
+| Model | Request and enforceable bounds | Standard text price per million tokens |
+| --- | --- | --- |
+| [text-embedding-3-small](https://developers.openai.com/api/docs/models/text-embedding-3-small) | Embeddings, 1–1,536 selected dimensions; up to 32 items locally, 8,192 input tokens per item and 300,000 aggregate at the API. Each text is validated locally and a full 8,192-token allowance is reserved per item. | $0.02 input |
+| [gpt-4o-mini-2024-07-18](https://developers.openai.com/api/docs/models/gpt-4o-mini) | Chat Completions preserves the existing message roles and JSON-object response. The 128,000-token context is the conservative input estimate, including framing; `max_completion_tokens` caps all output at a configured 1–2,048 tokens. One text completion; no tools, streaming, or optional storage. | $0.15 input; $0.60 output |
+
+The generation estimate intentionally reserves the entire context, not an
+approximate tokenizer count or a guessed message-framing overhead. Local UTF-8
+payload limits are size checks, not token pricing; the embedding route uses
+the documented model limit, and generation prices its output cap separately.
+No tokenizer or tokenizer download is needed. The ledger enforces these
+bounds against the explicitly configured application and approval limits.
+The catalog `openai-standard-2026-12-17` uses prices reviewed on that date
+(not a provider-specified effective date), integer USD nanodollars,
+upward rounding, Standard processing and no caching discounts or speculative
+credits. It fails closed on January 14, 2027, the [announced shutdown date](https://developers.openai.com/api/docs/deprecations#upcoming-deprecations)
+of the selected snapshot. Recheck models, pricing and account eligibility
+before Task 2.5; there is no automatic refresh or substitution. Disabling
+`store` does not eliminate all provider-side retention.
+
+**Prepared authorization only.** For ingestion, stage the fixture in SQLite,
+review the exact staged chunk disclosure and explicitly acknowledge it before
+embedding and publishing. For a controlled query, prepare both the question
+and the exact LangChain messages based on known eligible passages from SQLite
+before issuing one approval. The actual RAG run rebuilds the approved payload
+and checks the selected evidence and revision scope. If retrieval produces a
+different prompt, no generation is sent; any query embedding that already ran
+is still accounted for. Each run keeps its request ID and each send has a
+distinct attempt ID. Arbitrary post-retrieval content is not preapproved and
+there is no automatic reapproval or general staged-approval UI.
+
+**Dispatch and accounting.** The shared paid executor reserves and commits send
+eligibility before producing a one-use permit. The HTTP guard compares the SDK
+method, official endpoint, headers and canonical encoded body with that permit.
+The SDK uses only backend BYOK; inherited routing values are overridden or
+rejected, proxy inheritance and redirects are disabled, SDK retries are zero,
+and wire logging is disabled. The injected transport is trusted process code;
+a future live transport must itself disable retries and proxy inheritance. The
+one-second embedding, two-second generation, and eight-second query deadlines
+remain in place and can end an attempt before its approval deadline. The
+dispatch guard is not a sandbox against code executing in the backend process.
+
+Known usage settles pinned prices even when the result is unusable or over
+the reservation. Results are withheld when settlement fails or usage is
+ambiguous. Missing usage, transport failures, and HTTP errors (including
+authentication failures and rate limits) do not establish zero charge; they
+retain a hold. An SDK request stopped by the final guard before forwarding can
+settle as unsent. Citations still come from SQLite; successful structured
+parsing does not establish semantic grounding.
+
+From the backend directory, with no provider credentials:
+
+```sh
+uv --offline run --locked pytest tests/test_openai_adapter.py tests/test_spending.py
+# With the explicit local Qdrant service running:
+uv --offline run --locked pytest -m qdrant_integration -k intercepted_openai -s
 ```
 
 ## Backend checks

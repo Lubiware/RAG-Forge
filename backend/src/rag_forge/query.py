@@ -1,7 +1,7 @@
 """One bounded deterministic retrieval-to-answer execution path."""
 
 import asyncio
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from rag_forge.generation import (
     AbstainedDraft,
@@ -67,15 +67,17 @@ class RAGQuery:
         self._retrieval = retrieval
         self._generator = generator
 
-    async def execute(self, request: QueryRequest) -> QueryResult:
+    async def execute(
+        self, request: QueryRequest, *, request_id: UUID | None = None
+    ) -> QueryResult:
         settings = QuerySettings.model_validate(
             request.model_dump(exclude={"question"})
         )
-        request_id = str(uuid4())
+        reference = str(request_id or uuid4())
         error: ErrorCode
         try:
             async with asyncio.timeout(QUERY_TIMEOUT_SECONDS) as deadline:
-                result = await self._execute(request_id, request, settings)
+                result = await self._execute(reference, request, settings)
             if deadline.expired():
                 raise TimeoutError
             return result
@@ -88,7 +90,7 @@ class RAGQuery:
         except Exception:
             error = "execution_failed"
         return QueryResult(
-            request_id=request_id, outcome="failed", settings=settings, error=error
+            request_id=reference, outcome="failed", settings=settings, error=error
         )
 
     async def _execute(

@@ -1,0 +1,762 @@
+import asyncio
+import json
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from rag_forge.generation import format_request
+from rag_forge.ingestion.models import RankedPoint
+from rag_forge.ingestion.service import FixtureIndex, FixtureIndexingError
+from rag_forge.ingestion.text import Chunking, TextFixture
+from rag_forge.persistence.fixtures import FixtureStore
+from rag_forge.persistence.sqlite import SQLiteStore
+from rag_forge.providers.contracts import ProviderError
+from rag_forge.providers.openai_adapter import OpenAIIntegration, QueryPlan
+from rag_forge.providers.openai_payload import EMBEDDING_MODEL, GENERATION_MODEL
+from rag_forge.query_models import QueryRequest
+from rag_forge.retrieval import RankedPassage
+from rag_forge.spending.credentials import PaidConfiguration
+from rag_forge.spending.execution import AttemptContext, DispatchPermit
+from rag_forge.spending.ledger import Ledger
+from rag_forge.spending.models import (
+    ApprovalTerms,
+    Policy,
+    Usage,
+    fingerprint,
+)
+
+pytestmark = pytest.mark.anyio
+KEY = "synthetic-openai-credential"
+PASSAGE = "Fixture private marker: hours start at nine."
+QUESTION = "When do the fixture hours start?"
+NOW = int(datetime(2026, 12, 17, 12, tzinfo=UTC).timestamp() * 1000)
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def embedding(*vectors: list) -> dict:
+    return {
+        "object": "list",
+        "model": EMBEDDING_MODEL,
+        "data": [
+            {"object": "embedding", "index": i, "embedding": vector}
+            for i, vector in enumerate(vectors)
+        ],
+        "usage": {"prompt_tokens": 5, "total_tokens": 5},
+    }
+
+
+def completion(content: str) -> dict:
+    return {
+        "id": "synthetic",
+        "created": 0,
+        "object": "chat.completion",
+        "model": GENERATION_MODEL,
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 1},
+        },
+        "service_tier": "default",
+    }
+
+
+class Harness:
+    def __init__(self, path: Path, index: FixtureIndex, *, ceiling: int = 100_000_000):
+        self.sqlite = SQLiteStore(path)
+        self.sqlite.initialize()
+        self.store = FixtureStore(self.sqlite)
+        self.base = self.store.create_knowledge_base()
+        self.now = NOW
+        self.ledger = Ledger(
+            self.sqlite,
+            Policy(
+                ceiling=ceiling,
+                max_input_tokens=128_000,
+            ),
+            lambda: self.now,
+        )
+        self.config = PaidConfiguration(enabled=True, credential=SecretStr(KEY))
+        self.index = index
+        self.calls: list[httpx.Request] = []
+        self.closed = 0
+        self.reply: Callable[[httpx.Request], httpx.Response] = lambda req: (
+            httpx.Response(200, json=embedding([1, 0]))
+        )
+        self.provider = self.integration()
+
+    def integration(
+        self,
+        *,
+        dimensions: int = 2,
+        output_limit: int = 128,
+        config: PaidConfiguration | None = None,
+    ) -> OpenAIIntegration:
+        return OpenAIIntegration(
+            config or self.config,
+            self.ledger,
+            self.store,
+            self.index,
+            dimensions=dimensions,
+            output_limit=output_limit,
+            transport_factory=self.transport,
+        )
+
+    def transport(self) -> httpx.AsyncBaseTransport:
+        harness = self
+
+        class Intercept(httpx.MockTransport):
+            async def aclose(self) -> None:
+                harness.closed += 1
+                await super().aclose()
+
+        return Intercept(self.handle)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request)
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        assert str(request.url) in (
+            "https://api.openai.com/v1/embeddings",
+            "https://api.openai.com/v1/chat/completions",
+        )
+        with self.sqlite.connect() as db:
+            assert (
+                db.execute(
+                    "SELECT COUNT(*) FROM paid_attempts WHERE state = 'in_flight' AND reservation > 0"
+                ).fetchone()[0]
+                >= 1
+            )
+        return self.reply(request)
+
+    def terms(self, *, attempts: int = 1, estimate: int = 25_000_000) -> ApprovalTerms:
+        return ApprovalTerms(
+            request_id=uuid4(),
+            max_usage=Usage(input_tokens=150_000, output_tokens=2048),
+            max_attempts=attempts,
+            maximum_estimate=estimate,
+            expires_ms=self.now + 10_000,
+            deadline_ms=self.now + 10_000,
+        )
+
+    def approve(self, plan) -> UUID:
+        return self.provider.approve(
+            plan, acknowledged=fingerprint(self.provider.preview(plan))
+        )
+
+    async def stage(self, *, passage: str = PASSAGE, chunking: Chunking = Chunking()):
+        return await self.provider.stage_document(
+            self.base,
+            TextFixture(passage.encode(), "fixture-hours", "hours.txt"),
+            self.terms(),
+            chunking,
+        )
+
+    def query_plan(self, revision) -> QueryPlan:
+        return QueryPlan(
+            QueryRequest(knowledge_base_ids=(self.base,), question=QUESTION),
+            (RankedPassage(revision.chunks[0], 1.0),),
+            self.terms(attempts=2),
+        )
+
+
+@pytest.fixture
+def demo(tmp_path: Path) -> Harness:
+    index = SimpleNamespace(
+        collection="fixture_openai_adapter",
+        write_and_verify=AsyncMock(),
+        rank=AsyncMock(),
+    )
+    return Harness(tmp_path / "openai.sqlite3", index)
+
+
+async def test_out_of_order_batch_and_exact_wire_options(demo: Harness) -> None:
+    plan = await demo.stage(passage="abcdWXYZ", chunking=Chunking(size=4, overlap=0))
+    reply = embedding([1, 0], [0, 1])
+    reply["data"].reverse()
+    demo.reply = lambda req: httpx.Response(200, json=reply)
+    approval = demo.approve(plan)
+    revision = await demo.provider.publish_document(plan, approval)
+    (request,) = demo.calls
+    assert json.loads(request.content) == {
+        "input": ["abcd", "WXYZ"],
+        "dimensions": 2,
+        "model": EMBEDDING_MODEL,
+        "encoding_format": "float",
+    }
+    (_, points), _ = demo.index.write_and_verify.await_args
+    assert points == (
+        (revision.chunks[0].ref, (1, 0)),
+        (revision.chunks[1].ref, (0, 1)),
+    )
+    assert demo.ledger.summary().settled_estimate == 100
+    assert demo.ledger.summary().outstanding_holds == 0 and demo.closed == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "missing",
+        "count",
+        "duplicate",
+        "negative",
+        "dimensions",
+        "bool",
+        "nonfinite",
+        "string",
+        "zero",
+        "wrong_model",
+        "usage",
+    ],
+)
+async def test_bad_embedding_reconciles_without_publication(
+    demo: Harness, bad: str
+) -> None:
+    plan = await demo.stage()
+    reply = embedding([1, 0])
+    item = reply["data"][0]
+    if bad == "missing":
+        del item["index"]
+    elif bad == "count":
+        reply["data"] = []
+    elif bad == "duplicate":
+        plan = await demo.stage(
+            passage="abcdWXYZ", chunking=Chunking(size=4, overlap=0)
+        )
+        reply["data"].append(dict(item))
+    elif bad == "wrong_model":
+        reply["model"] = "other-model"
+    elif bad == "usage":
+        del reply["usage"]
+    elif bad == "negative":
+        item["index"] = -1
+    else:
+        item["embedding"] = {
+            "dimensions": [1],
+            "bool": [True, 0],
+            "nonfinite": [1e309, 1],
+            "string": ["1", 0],
+            "zero": [0, 0],
+        }[bad]
+    # Build bytes directly to exercise strict wire decoding, including numeric overflow.
+    demo.reply = lambda req: httpx.Response(
+        200,
+        content=json.dumps(reply).replace("Infinity", "1e309"),
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(FixtureIndexingError, match="embedding"):
+        await demo.provider.publish_document(plan, demo.approve(plan))
+    assert len(demo.calls) == demo.closed == 1
+    demo.index.write_and_verify.assert_not_awaited()
+    summary = demo.ledger.summary()
+    if bad in ("wrong_model", "usage"):
+        assert summary.unknown_usage_count == 1 and summary.outstanding_holds > 0
+    else:
+        assert summary.settled_estimate == 100 and summary.outstanding_holds == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "answer",
+        "abstain",
+        "citation",
+        "finish",
+        "refusal",
+        "tool",
+        "multiple",
+        "malformed",
+        "missing_usage",
+        "bad_usage",
+    ],
+)
+async def test_shared_query_uses_exact_prepared_messages_and_settles(
+    demo: Harness, case: str
+) -> None:
+    document = await demo.stage()
+    revision = await demo.provider.publish_document(document, demo.approve(document))
+    plan = demo.query_plan(revision)
+    demo.index.rank.return_value = (RankedPoint(revision.chunks[0].ref, 1.0),)
+    citation = revision.chunks[0].ref.chunk_id if case != "citation" else str(uuid4())
+    content = json.dumps(
+        {"outcome": "completed", "answer": "Nine.", "citations": [citation]}
+    )
+    if case == "abstain":
+        content = '{"outcome":"insufficient_evidence"}'
+    reply = completion(content)
+    choice = reply["choices"][0]
+    if case == "finish":
+        choice["finish_reason"] = "length"
+    elif case == "refusal":
+        choice["message"]["refusal"] = "private refusal marker"
+    elif case == "tool":
+        choice["message"]["tool_calls"] = [{}]
+    elif case == "multiple":
+        reply["choices"].append(choice.copy())
+    elif case == "malformed":
+        choice["message"]["content"] = "not-json"
+    elif case == "missing_usage":
+        del reply["usage"]
+    elif case == "bad_usage":
+        reply["usage"]["total_tokens"] = 20
+    demo.reply = lambda req: httpx.Response(
+        200, json=reply if req.url.path.endswith("completions") else embedding([1, 0])
+    )
+    result = await demo.provider.query(plan, demo.approve(plan))
+    assert result.request_id == str(plan.terms.request_id)
+    assert len(demo.calls) == demo.closed == 3
+    assert json.loads(demo.calls[-2].content)["input"] == [QUESTION]
+    wire = json.loads(demo.calls[-1].content)
+    assert wire == {
+        "model": GENERATION_MODEL,
+        "messages": [
+            {"role": m.role, "content": m.content}
+            for m in format_request(QUESTION, plan.expected_evidence).messages
+        ],
+        "max_completion_tokens": 128,
+        "response_format": {"type": "json_object"},
+        "stream": False,
+        "store": False,
+        "n": 1,
+        "service_tier": "default",
+    }
+    assert "hours.txt" not in demo.calls[-1].content.decode()
+    summary = demo.ledger.summary()
+    if case in ("missing_usage", "bad_usage"):
+        assert (
+            summary.outstanding_holds == 19_276_800 and summary.settled_estimate == 200
+        )
+    else:
+        assert summary.outstanding_holds == 0 and summary.settled_estimate == 2900
+    if case == "answer":
+        assert (
+            result.outcome == "completed"
+            and result.citations[0].display_name == "hours.txt"
+        )
+        assert result.grounding_status == "not_performed"
+    elif case == "abstain":
+        assert result.outcome == "insufficient_evidence"
+    else:
+        assert result.outcome == "failed" and not result.citations
+
+
+@pytest.mark.parametrize(
+    "status", [301, 400, 401, 403, 429, 500, 503, "timeout", "connect"]
+)
+async def test_dispatch_failures_do_not_retry_or_release_unknown_hold(
+    demo: Harness,
+    status: int | str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    plan = await demo.stage()
+    marker = "fixture-response-and-exception-canary"
+
+    def reply(req: httpx.Request) -> httpx.Response:
+        if status == "timeout":
+            raise httpx.ReadTimeout(marker)
+        if status == "connect":
+            raise httpx.ConnectError(marker)
+        assert isinstance(status, int)
+        return httpx.Response(
+            status,
+            json={"error": {"message": marker}},
+            headers={
+                "location": "https://invalid.example/redirect",
+                "x-should-retry": "true",
+                "x-request-id": marker,
+            },
+        )
+
+    demo.reply = reply
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(FixtureIndexingError) as result:
+            await demo.provider.publish_document(plan, demo.approve(plan))
+    assert len(demo.calls) == demo.closed == 1
+    assert demo.ledger.summary().outstanding_holds == 163_840
+    assert demo.ledger.summary().unknown_usage_count == 1
+    with demo.sqlite.connect() as db:
+        dump = "\n".join(
+            line
+            for line in db.iterdump()
+            if line.startswith(('INSERT INTO "paid_', 'INSERT INTO "spending_policy"'))
+        )
+    for canary in (marker, KEY, PASSAGE):
+        assert canary not in caplog.text + str(result.value) + dump
+
+
+async def test_conflicting_environment_does_not_change_outbound_request(
+    demo: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "OPENAI_API_KEY",
+        "OPENAI_ADMIN_KEY",
+        "OPENAI_ORG_ID",
+        "OPENAI_PROJECT_ID",
+        "OPENAI_WEBHOOK_SECRET",
+        "OPENAI_LOG",
+    ):
+        monkeypatch.setenv(name, "synthetic-conflicting-value")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://wrong.invalid/")
+    monkeypatch.setenv("HTTPS_PROXY", "http://wrong.invalid/")
+    plan = await demo.stage()
+    approval = demo.approve(plan)
+    with monkeypatch.context() as env:
+        env.setenv(
+            "OPENAI_CUSTOM_HEADERS", "OpenAI-Project: synthetic-conflicting-value"
+        )
+        with pytest.raises(ProviderError, match="custom environment headers"):
+            demo.provider.preview(plan)
+    assert not demo.calls and demo.ledger.summary().outstanding_holds == 0
+    await demo.provider.publish_document(plan, approval)
+    assert len(demo.calls) == demo.closed == 1
+    (request,) = demo.calls
+    assert not {"openai-project", "openai-organization"} & request.headers.keys()
+    assert "synthetic-conflicting-value" not in str(request.headers.raw)
+
+
+@pytest.mark.parametrize(
+    "denial", ["no_approval", "disabled", "rotated", "scope", "expired", "budget"]
+)
+async def test_denial_never_dispatches_or_reserves(
+    tmp_path: Path,
+    demo: Harness,
+    denial: str,
+) -> None:
+    if denial == "budget":
+        demo = Harness(tmp_path / "low.sqlite", demo.index, ceiling=200_000)
+    plan = await demo.stage()
+    if denial == "budget":
+        from dataclasses import replace
+
+        plan = replace(
+            plan, terms=plan.terms.model_copy(update={"maximum_estimate": 190_000})
+        )
+        demo.reply = lambda req: httpx.Response(
+            200,
+            json=embedding([0, 0])
+            | {"usage": {"prompt_tokens": 9000, "total_tokens": 9000}},
+        )
+        with pytest.raises(FixtureIndexingError):
+            await demo.provider.publish_document(plan, demo.approve(plan))
+        plan = await demo.stage(passage="Second synthetic document")
+        plan = replace(
+            plan, terms=plan.terms.model_copy(update={"maximum_estimate": 190_000})
+        )
+    approval = uuid4() if denial == "no_approval" else demo.approve(plan)
+    provider = demo.provider
+    if denial == "disabled":
+        provider = demo.integration(config=PaidConfiguration())
+    elif denial == "rotated":
+        provider = demo.integration(
+            config=PaidConfiguration(
+                enabled=True, credential=SecretStr("synthetic-replacement-key")
+            )
+        )
+    elif denial == "scope":
+        plan = await demo.stage(passage="Unapproved content in another staged revision")
+    elif denial == "expired":
+        demo.now = plan.terms.expires_ms
+    with pytest.raises(FixtureIndexingError):
+        await provider.publish_document(plan, approval)
+    assert len(demo.calls) == int(denial == "budget")
+    with demo.sqlite.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM paid_attempts").fetchone() == (
+            int(denial == "budget"),
+        )
+    assert demo.ledger.summary().outstanding_holds == 0
+    if denial == "budget":
+        assert demo.ledger.summary().settled_estimate == 180_000
+
+
+@pytest.mark.parametrize(
+    "limit", ["empty", "large", "batch", "dims", "output", "price", "scope"]
+)
+async def test_capability_and_bound_failures_are_pre_dispatch(
+    demo: Harness, limit: str
+) -> None:
+    if limit in ("dims", "output"):
+        with pytest.raises(ProviderError):
+            demo.integration(
+                dimensions=1537 if limit == "dims" else 2,
+                output_limit=2049 if limit == "output" else 128,
+            )
+    elif limit in ("empty", "large"):
+        from rag_forge.providers.openai_payload import prepare_embeddings
+
+        plan = await demo.stage()
+        scope = (demo.store.require_staged(plan.revision, demo.provider._profile),)
+        with pytest.raises(ProviderError):
+            prepare_embeddings(
+                ("" if limit == "empty" else "é" * 4097,),
+                2,
+                scope,
+                query=False,
+                today=demo.provider._today(),
+            )
+    else:
+        plan = await demo.stage(
+            passage="a" * 132 if limit == "batch" else PASSAGE,
+            chunking=Chunking(size=4, overlap=0),
+        )
+        if limit == "price":
+            demo.now = int(datetime(2027, 1, 14, tzinfo=UTC).timestamp() * 1000)
+        if limit == "scope":
+            demo.store.fail(plan.revision)
+        with pytest.raises(ValueError if limit == "scope" else ProviderError):
+            demo.provider.preview(plan)
+    assert not demo.calls
+
+
+async def test_changed_generation_options_and_evidence_do_not_dispatch(
+    demo: Harness,
+) -> None:
+    document = await demo.stage()
+    revision = await demo.provider.publish_document(document, demo.approve(document))
+    demo.index.rank.return_value = (RankedPoint(revision.chunks[0].ref, 1),)
+    plan = demo.query_plan(revision)
+    approved = demo.approve(plan)
+    result = await demo.integration(output_limit=129).query(plan, approved)
+    assert result.outcome == "failed"
+    assert (
+        len(demo.calls) == 2
+    )  # Document and query only; no changed generation request.
+    assert demo.ledger.summary().settled_estimate == 200
+
+
+async def test_successful_response_is_withheld_if_accounting_fails(
+    demo: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_forge.spending.models import Code, Denied
+
+    def fail(*args, **kwargs):
+        raise Denied(Code.STORAGE)
+
+    plan = await demo.stage()
+    monkeypatch.setattr(demo.ledger, "settle", fail)
+    with pytest.raises(FixtureIndexingError):
+        await demo.provider.publish_document(plan, demo.approve(plan))
+    assert len(demo.calls) == 1
+    assert demo.ledger.summary().outstanding_holds == 163_840
+    demo.index.write_and_verify.assert_not_awaited()
+
+
+async def test_one_shot_guard_rejects_modified_or_replayed_dispatch(
+    demo: Harness,
+) -> None:
+    from rag_forge.providers.openai_transport import _OneShot
+
+    plan = await demo.stage()
+    prepared = demo.provider._document(plan.revision)
+    capture = AsyncMock(return_value=httpx.Response(200))
+    inner = httpx.MockTransport(capture)
+    permit = DispatchPermit(
+        AttemptContext(uuid4(), uuid4(), uuid4()),
+        prepared.disclosure,
+        asyncio.get_running_loop().time() + 2,
+    )
+    guard = _OneShot(inner, prepared, KEY, permit)
+
+    def request(url: str, content: bytes, method: str = "POST") -> httpx.Request:
+        return httpx.Request(
+            method,
+            url,
+            content=content,
+            headers={
+                "authorization": f"Bearer {KEY}",
+                "content-type": "application/json",
+            },
+        )
+
+    expected = "https://api.openai.com/v1/embeddings"
+    for unexpected in (
+        request("https://wrong.invalid/v1/embeddings", prepared.body),
+        request("https://api.openai.com/v1/models", prepared.body),
+        request(expected, prepared.body, "GET"),
+        request(expected, prepared.body.replace(b'"dimensions":2', b'"dimensions":3')),
+    ):
+        with pytest.raises(httpx.RequestError):
+            await guard.handle_async_request(unexpected)
+    assert capture.await_count == 0
+    await guard.handle_async_request(request(expected, prepared.body))
+    with pytest.raises(httpx.RequestError):
+        await guard.handle_async_request(request(expected, prepared.body))
+    assert capture.await_count == 1
+    await guard.aclose()
+
+
+@pytest.mark.qdrant_integration
+async def test_intercepted_openai_fixture_rag_with_real_qdrant(tmp_path: Path) -> None:
+    from rag_forge.config import Settings
+    from rag_forge.ingestion.service import FixtureIngestion
+    from rag_forge.persistence.qdrant import open_fixture_index, open_qdrant_client
+    from rag_forge.providers.deterministic import DeterministicEmbeddingProvider
+
+    url = Settings().qdrant_url
+    collection = f"rag_forge_fixture_{uuid4().hex}"
+    async with open_qdrant_client(url) as qdrant:
+        assert not await qdrant.collection_exists(collection)
+        try:
+            async with open_fixture_index(url, collection) as index:
+                demo = Harness(tmp_path / "qdrant-sdk.sqlite3", index)
+                demo.reply = lambda req: httpx.Response(200, json=embedding([3, 4]))
+                document = await demo.stage()
+                revision = await demo.provider.publish_document(
+                    document, demo.approve(document)
+                )
+                foreign = "Other hours are private and not allowed in this scope."
+                deterministic = DeterministicEmbeddingProvider(
+                    {foreign: (1, 0)}, model_id=EMBEDDING_MODEL
+                )
+                await FixtureIngestion(demo.store, index, deterministic).ingest(
+                    demo.store.create_knowledge_base(),
+                    TextFixture(foreign.encode(), "foreign", "foreign.txt"),
+                )
+                plan = demo.query_plan(revision)
+                chunk = revision.chunks[0]
+                reply = completion(
+                    json.dumps(
+                        {
+                            "outcome": "completed",
+                            "answer": "Nine.",
+                            "citations": [chunk.ref.chunk_id],
+                        }
+                    )
+                )
+                demo.reply = lambda req: httpx.Response(
+                    200,
+                    json=reply
+                    if req.url.path.endswith("completions")
+                    else embedding([1, 0]),
+                )
+                result = await demo.provider.query(plan, demo.approve(plan))
+                assert result.outcome == "completed" and result.answer == "Nine."
+                assert result.citations[0].score == pytest.approx(0.6)
+                assert result.citations[0].passage == PASSAGE
+                assert result.citations[0].source_id == "fixture-hours"
+                assert result.citations[0].display_name == "hours.txt"
+                assert foreign not in demo.calls[-1].content.decode()
+                assert [r.url.path for r in demo.calls] == [
+                    "/v1/embeddings",
+                    "/v1/embeddings",
+                    "/v1/chat/completions",
+                ]
+                with demo.sqlite.connect() as db:
+                    accounting = db.execute(
+                        "SELECT reservation, estimated_cost, state FROM paid_attempts",
+                    ).fetchall()
+                assert accounting == [
+                    (163840, 100, "settled"),
+                    (163840, 100, "settled"),
+                    (19276800, 2700, "settled"),
+                ]
+                print(
+                    "Intercepted OpenAI RAG: 3 SDK dispatches; cited Nine. at cosine 0.6;",
+                    accounting,
+                )
+        finally:
+            if await qdrant.collection_exists(collection):
+                await qdrant.delete_collection(collection)
+        assert not await qdrant.collection_exists(collection)
+
+
+@pytest.mark.parametrize("where", ["transport", "after_response"])
+async def test_real_sdk_cancellation_retains_hold_or_settles_known_usage(
+    demo: Harness,
+    where: str,
+) -> None:
+    from rag_forge.spending.models import AttemptState
+
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+
+    async def pause() -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    async def intercept(req: httpx.Request) -> httpx.Response:
+        response = demo.handle(req)
+        if where == "transport":
+            await pause()
+        return response
+
+    class Controlled(httpx.MockTransport):
+        async def aclose(self) -> None:
+            if where == "after_response":
+                await pause()
+            await super().aclose()
+
+    demo.provider._transport_factory = lambda: Controlled(intercept)
+    plan = await demo.stage()
+    approval = demo.approve(plan)
+    pending = asyncio.create_task(demo.provider.publish_document(plan, approval))
+    await asyncio.wait_for(entered.wait(), 2)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert cleaned.is_set() and len(demo.calls) == 1
+    with demo.sqlite.connect() as db:
+        state, cost = db.execute(
+            "SELECT state, estimated_cost FROM paid_attempts"
+        ).fetchone()
+    assert (state, cost) == (
+        (AttemptState.UNKNOWN, None)
+        if where == "transport"
+        else (AttemptState.SETTLED, 100)
+    )
+    demo.index.write_and_verify.assert_not_awaited()
+
+
+async def test_concurrent_runs_keep_their_approved_contexts(demo: Harness) -> None:
+    plans = (await demo.stage(), await demo.stage(passage="Second fixture."))
+    approvals = tuple(demo.approve(plan) for plan in plans)
+    arrived, release = asyncio.Event(), asyncio.Event()
+
+    async def intercept(req: httpx.Request) -> httpx.Response:
+        response = demo.handle(req)
+        if len(demo.calls) == 2:
+            arrived.set()
+        await release.wait()
+        return response
+
+    demo.provider._transport_factory = lambda: httpx.MockTransport(intercept)
+    attempts = [
+        asyncio.create_task(demo.provider.publish_document(plan, approval))
+        for plan, approval in zip(plans, approvals, strict=True)
+    ]
+    try:
+        await asyncio.wait_for(arrived.wait(), 2)
+        assert demo.ledger.summary().outstanding_holds == 327_680
+    finally:
+        release.set()
+        await asyncio.gather(*attempts)
+
+    assert {json.loads(req.content)["input"][0] for req in demo.calls} == {
+        PASSAGE,
+        "Second fixture.",
+    }
+    for approval in approvals:
+        assert demo.ledger.summary(approval).settled_estimate == 100
+    assert demo.ledger.summary().outstanding_holds == 0
